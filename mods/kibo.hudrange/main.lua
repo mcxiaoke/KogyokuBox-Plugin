@@ -26,6 +26,7 @@ local seen_ids, prev_count = {}, nil
 local known_by_world = {}
 local camera_type
 local lua_mgr_type
+local worldmap_table_type
 local last_cmd = ""
 
 local function number_at(g, obj, field)
@@ -143,6 +144,36 @@ local function read_vec3(g, v)
   if x and y and z then
     return x, y, z
   end
+end
+
+-- 远距离未进 AOI 且不在 SpecialMonsterHudManager（如大世界 Boss / 霸主）时，
+-- 从 TDWorldmapTable 静态出生表兜底读取坐标，确保雷达无需走近即可报出方位与距离。
+local function lookup_static_pos(g, wid, oid)
+  if not wid or wid <= 0 or not oid or oid <= 0 then
+    return nil
+  end
+  worldmap_table_type = worldmap_table_type or g.find("Azur.Gameplay.Table", "TDWorldmapTable")
+  if not worldmap_table_type then
+    return nil
+  end
+  local ok, row = pcall(g.invoke, worldmap_table_type, "GetDataNullable", { "System.Int32", "System.Int32" }, oid, wid)
+  if not ok or not row then
+    return nil
+  end
+  local oki, rid = pcall(g.invoke, row, "get_id", {})
+  local okc, cid = pcall(g.invoke, row, "get_cityId", {})
+  if not oki or rid ~= oid or not okc or cid ~= wid then
+    return nil
+  end
+  local okp, pos = pcall(g.invoke, row, "get_Position", {})
+  if not okp or not pos then
+    return nil
+  end
+  local x, y, z = read_vec3(g, pos)
+  if x and (x ~= 0 or y ~= 0 or z ~= 0) then
+    return x, y, z
+  end
+  return nil
 end
 
 local function hud_target_positions(g, manager)
@@ -564,10 +595,18 @@ local function scan_server_specials(ctx, g, manager, world_cls)
             else
               local okhb, has_bp = pcall(g.get, obj, "hasBornPositionSet")
               local okbp, bp = pcall(g.get, obj, "bornPosition")
+              local got_bp = false
               if okbp and bp then
                 local bx, by, bz = read_vec3(g, bp)
                 if bx and ((okhb and has_bp == true) or (bx ~= 0 or by ~= 0 or bz ~= 0)) then
                   entry.x, entry.y, entry.z = bx, by, bz
+                  got_bp = true
+                end
+              end
+              if not got_bp and entry.x == nil then
+                local sx, sy, sz = lookup_static_pos(g, wid, oid)
+                if sx then
+                  entry.x, entry.y, entry.z = sx, sy, sz
                 end
               end
             end
@@ -673,7 +712,7 @@ local function drop_target()
 end
 
 function mod.on_start(ctx)
-  world_type, camera_type, target, target_tag, baseline, scene_seen = nil, nil, nil, nil, nil, nil
+  world_type, camera_type, lua_mgr_type, worldmap_table_type, target, target_tag, baseline, scene_seen = nil, nil, nil, nil, nil, nil, nil, nil
   pulse_left, since_sample = 0, 0
   since_count, special_now = 0, nil
   special_list, target_hint = {}, nil
@@ -867,7 +906,7 @@ function mod.on_stop(ctx)
   if baseline then
     release(ctx.game)
   end
-  world_type, camera_type, target, target_tag, baseline, scene_seen = nil, nil, nil, nil, nil, nil
+  world_type, camera_type, lua_mgr_type, worldmap_table_type, target, target_tag, baseline, scene_seen = nil, nil, nil, nil, nil, nil, nil, nil
   special_list, target_hint = {}, nil
   seen_ids, prev_count = {}, nil
   pulse_left, scan_blocked = 0, true
