@@ -1,0 +1,202 @@
+{
+    "schema":  1,
+    "title":  "追踪传送",
+    "description":  "按 F12 传送到游戏当前追踪目标；也支持输入坐标、大地图光标与自定义点位（仅当前地图）。",
+    "fields":  [
+                   {
+                       "key":  "point_name",
+                       "type":  "text",
+                       "group":  "自定义点位",
+                       "label":  "点位名称",
+                       "description":  "最长 32 字；留空时自动命名为 点位 N",
+                       "max_length":  32,
+                       "default":  ""
+                   },
+                   {
+                       "key":  "selected_points",
+                       "type":  "checklist",
+                       "group":  "自定义点位",
+                       "label":  "已保存点位",
+                       "description":  "只勾选一个点位后使用下方传送到所选点位；按地图分组",
+                       "source":  "catalog.json",
+                       "empty_hint":  "进入大世界保存当前位置后，这里会按地图列出已保存点位。",
+                       "default":  ""
+                   },
+                   {
+                       "key":  "hotkey_tracked",
+                       "type":  "hotkey",
+                       "group":  "快捷键",
+                       "label":  "传送到当前追踪目标",
+                       "default":  {
+                                       "key":  27,
+                                       "control":  false,
+                                       "alt":  false,
+                                       "shift":  false
+                                   },
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "hotkey_map",
+                       "type":  "hotkey",
+                       "group":  "快捷键",
+                       "label":  "传送到大地图光标",
+                       "default":  {
+                                       "key":  25,
+                                       "control":  false,
+                                       "alt":  false,
+                                       "shift":  false
+                                   },
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "hotkey_save",
+                       "type":  "hotkey",
+                       "group":  "快捷键",
+                       "label":  "保存当前位置为点位",
+                       "default":  {
+                                       "key":  26,
+                                       "control":  false,
+                                       "alt":  false,
+                                       "shift":  false
+                                   },
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "hotkey_selected",
+                       "type":  "hotkey",
+                       "group":  "快捷键",
+                       "label":  "传送到所选点位",
+                       "default":  {
+                                       "key":  0,
+                                       "control":  false,
+                                       "alt":  false,
+                                       "shift":  false
+                                   },
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "close_map",
+                       "type":  "checkbox",
+                       "group":  "大地图与落点",
+                       "label":  "传送后关闭大地图",
+                       "default":  true
+                   },
+                   {
+                       "key":  "cross_map",
+                       "type":  "checkbox",
+                       "group":  "大地图与落点",
+                       "label":  "允许跨世界传送到追踪任务",
+                       "description":  "追踪任务在另一张地图时，通过游戏原生任务跳转进入目标世界后再传送到目标位置",
+                       "default":  true
+                   },
+                   {
+                       "key":  "ground_search_height",
+                       "type":  "number",
+                       "group":  "大地图与落点",
+                       "label":  "落点搜索高度（米）",
+                       "min":  10,
+                       "max":  1000,
+                       "step":  10,
+                       "default":  200,
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "ground_wait_sec",
+                       "type":  "number",
+                       "group":  "大地图与落点",
+                       "label":  "等待地面加载超时（秒）",
+                       "min":  1,
+                       "max":  15,
+                       "step":  0.5,
+                       "default":  8,
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "x",
+                       "type":  "number",
+                       "group":  "手动传送",
+                       "label":  "X（米）",
+                       "min":  -1000000,
+                       "max":  1000000,
+                       "step":  1,
+                       "default":  0,
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "y",
+                       "type":  "number",
+                       "group":  "手动传送",
+                       "label":  "Y（高度，米）",
+                       "min":  -1000000,
+                       "max":  1000000,
+                       "step":  1,
+                       "default":  0,
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "z",
+                       "type":  "number",
+                       "group":  "手动传送",
+                       "label":  "Z（米）",
+                       "min":  -1000000,
+                       "max":  1000000,
+                       "step":  1,
+                       "default":  0,
+                       "advanced":  true
+                   },
+                   {
+                       "key":  "snap_ground",
+                       "type":  "checkbox",
+                       "group":  "手动传送",
+                       "label":  "贴地传送",
+                       "description":  "先探测目标地面再传送；关闭后按输入坐标直接送达",
+                       "default":  true,
+                       "advanced":  true
+                   }
+               ],
+    "actions":  [
+                    {
+                        "id":  "save_point",
+                        "label":  "保存当前位置为点位",
+                        "values":  {
+                                       "action":  "save_point"
+                                   }
+                    },
+                    {
+                        "id":  "tp_point",
+                        "label":  "传送到所选点位",
+                        "values":  {
+                                       "action":  "tp_point"
+                                   }
+                    },
+                    {
+                        "id":  "update_point",
+                        "label":  "用当前位置更新所选点位",
+                        "values":  {
+                                       "action":  "update_point"
+                                   }
+                    },
+                    {
+                        "id":  "delete_point",
+                        "label":  "删除所选点位",
+                        "values":  {
+                                       "action":  "delete_point"
+                                   }
+                    },
+                    {
+                        "id":  "refresh_points",
+                        "label":  "刷新点位列表",
+                        "save_fields":  false,
+                        "values":  {
+                                       "action":  "refresh_points"
+                                   }
+                    },
+                    {
+                        "id":  "tp_coords",
+                        "label":  "传送到输入坐标",
+                        "values":  {
+                                       "action":  "tp_coords"
+                                   }
+                    }
+                ]
+}

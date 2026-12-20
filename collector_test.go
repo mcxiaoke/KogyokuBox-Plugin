@@ -52,6 +52,11 @@ func TestAutoShopLuaSuite(t *testing.T) {
 	runLuaIn(t, "kogyoku.autoshop", "test.lua")
 }
 
+// TestTeleportLuaSuite 用假 LuaManager / 假 ctx 跑传送模组：F12 追踪目标、贴地/大地图传送、点位增删改与持久化、共享锁互斥。
+func TestTeleportLuaSuite(t *testing.T) {
+	runLuaIn(t, "kogyoku.teleport", "test.lua")
+}
+
 // TestCollectorSnapshotContract 校验 Lua 采集器的输出能直接喂给小玉的
 // nativePetExport：集合字段必须是数组，空集合写 {} 会让 json.Unmarshal 失败。
 func TestCollectorSnapshotContract(t *testing.T) {
