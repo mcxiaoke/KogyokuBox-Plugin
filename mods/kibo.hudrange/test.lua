@@ -9,10 +9,14 @@ local function new_ctx(opts)
   local manager = { outer = 1225, hud = 100, tag = 7, count = 3 }
   local scene = { tag = 11 }
   local world = { type = "AzurWorld" }
+  local aoi = { scale = 1.0, refreshes = 0, tag = 21 }
   local keys = {}
   local writes = 0
   local g = {
-    find = function(ns, name) return world end,
+    find = function(ns, name)
+      if name == "WorldAOIMgr" then return aoi end
+      return world
+    end,
   }
   function g.get(obj, field)
     if obj == scene and field == "<service>k__BackingField" then return scene end
@@ -25,12 +29,22 @@ local function new_ctx(opts)
     if field == "m_MainScreenOuterDistanceSqr" then obj.outer = value end
     if field == "m_MainScreenHudDistanceSqr" then obj.hud = value end
   end
-  function g.invoke(obj, method, args)
+  function g.invoke(obj, method, args, val)
     if method == "get_SpecialMonsterHudManager" then return manager end
     if method == "GetHashCode" then return obj.tag end
     if method == "get_Instance" then return world end
+    if method == "get_AOI" then return aoi end
+    if method == "get_AOIRangeScale" then return aoi.scale end
+    if method == "set_AOIRangeScale" then aoi.scale = val; return true end
+    if method == "RefreshCurGetter" then aoi.refreshes = aoi.refreshes + 1; return true end
   end
-  local settings = { range_m = 5000, pulse_sec = 5, always_on = opts.always_on or false }
+  local settings = {
+    range_m = 5000,
+    pulse_sec = 5,
+    always_on = opts.always_on or false,
+    aoi_enabled = opts.aoi_enabled or false,
+    aoi_scale = opts.aoi_scale or 3.0,
+  }
   local ctx
   ctx = {
     game = g,
@@ -42,7 +56,7 @@ local function new_ctx(opts)
     end,
     report = function(state, message) ctx.last = message end,
   }
-  return ctx, manager, keys, function() return writes end, settings
+  return ctx, manager, keys, function() return writes end, settings, aoi
 end
 
 local function ticks(ctx, seconds)
@@ -138,6 +152,25 @@ ticks(ctx6, 1.3)
 check("发现新目标自动脉冲拉远", manager6.outer == SQUARE)
 ticks(ctx6, 5.4)
 check("自动脉冲 5 秒后还原 1225", manager6.outer == 1225)
+
+-- 9. 内置 AOI 开关：开启拉大、改倍率、关闭还原、停用还原
+local ctx7, _, _, _, settings7, aoi7 = new_ctx()
+mod.on_start(ctx7)
+ticks(ctx7, 0.4)
+check("AOI 默认关闭保持 1.0", aoi7.scale == 1.0)
+settings7.aoi_enabled = true
+settings7.aoi_scale = 3.5
+ticks(ctx7, 0.4)
+check("开启 AOI 后设为 3.5", aoi7.scale == 3.5 and aoi7.refreshes >= 1)
+check("状态附带 AOI 标记", tostring(ctx7.last):find("AOI x3.5", 1, true) ~= nil)
+settings7.aoi_enabled = false
+ticks(ctx7, 0.4)
+check("关闭 AOI 后还原 1.0", aoi7.scale == 1.0)
+settings7.aoi_enabled = true
+ticks(ctx7, 0.4)
+check("再次开启 AOI", aoi7.scale == 3.5)
+mod.on_stop(ctx7)
+check("on_stop 还原 AOI 为 1.0", aoi7.scale == 1.0)
 
 if failed > 0 then
   error(failed .. " 项失败")

@@ -42,9 +42,14 @@ func TestCollectorLuaSuite(t *testing.T) {
 	runLua(t, "test.lua")
 }
 
-// TestHudRangeLuaSuite 用假 ctx 跑雷达状态机：进图自动扫、V 脉冲、F9 常驻、停止还原。
+// TestHudRangeLuaSuite 用假 ctx 跑雷达状态机：进图自动扫、V 脉冲、F9 常驻、停止还原、AOI 开关。
 func TestHudRangeLuaSuite(t *testing.T) {
 	runLuaIn(t, "kibo.hudrange", "test.lua")
+}
+
+// TestAutoShopLuaSuite 用假 LuaManager 跑自动购买状态机：扫表、串行购买、保留余额、cap 保护与上线自动买。
+func TestAutoShopLuaSuite(t *testing.T) {
+	runLuaIn(t, "kogyoku.autoshop", "test.lua")
 }
 
 // TestCollectorSnapshotContract 校验 Lua 采集器的输出能直接喂给小玉的

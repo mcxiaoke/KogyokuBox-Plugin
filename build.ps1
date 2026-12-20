@@ -54,9 +54,11 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $runtimeStage 'loader.ini'), "[loader]`r`ngraphics_library=`r`n", $utf8)
 
     $zip = Join-Path $output "KogyokuPetPlugin-$($manifest.version)-windows-$Architecture.zip"
+    # 清理同架构的历史版本插件包，只保留本次构建产物。
+    Get-ChildItem -LiteralPath $output -Filter "KogyokuPetPlugin-*-windows-$Architecture.zip" -File -ErrorAction SilentlyContinue |
+        Remove-Item -Force
     # Compress-Archive on Windows writes backslash entry names, which the installer
     # rejects; build the archive explicitly with forward slashes and no directory entries.
-    if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipStream = [System.IO.File]::Open($zip, [System.IO.FileMode]::CreateNew)

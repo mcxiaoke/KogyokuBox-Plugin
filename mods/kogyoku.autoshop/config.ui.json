@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "title": "商店自动购买",
+  "description": "从家园币与尤尼 NPC 商店自动购买已勾选的限购商品。支持设置最低保留余额、上线后自动购买，并串行节流发单。",
+  "fields": [
+    {
+      "key": "buy_on_login",
+      "type": "checkbox",
+      "label": "上线后自动购买",
+      "description": "进入大世界且角色数据就绪后自动执行一次购买（仅在离线重连后重新触发）",
+      "default": false
+    },
+    {
+      "key": "keep_home",
+      "type": "integer",
+      "label": "家园币保留至少",
+      "description": "购买家园商店商品时，至少保留该数量的家园币不花穿",
+      "min": 0,
+      "max": 2000000000,
+      "step": 1000,
+      "default": 10000
+    },
+    {
+      "key": "keep_uni",
+      "type": "integer",
+      "label": "尤尼保留至少",
+      "description": "购买尤尼商店商品时，至少保留该数量的尤尼不花穿",
+      "min": 0,
+      "max": 2000000000,
+      "step": 1000,
+      "default": 10000
+    }
+  ],
+  "actions": [
+    {
+      "id": "start",
+      "label": "立即购买",
+      "values": { "action": "start" }
+    },
+    {
+      "id": "stop",
+      "label": "停止",
+      "save_fields": false,
+      "values": { "action": "stop" }
+    },
+    {
+      "id": "scan",
+      "label": "刷新商店目录",
+      "save_fields": false,
+      "values": { "action": "scan" }
+    }
+  ]
+}

@@ -28,6 +28,9 @@ local camera_type
 local lua_mgr_type
 local worldmap_table_type
 local last_cmd = ""
+-- AOI 实体加载范围扩大（可选，与雷达同启停）
+local aoi_cls, aoi_inst, aoi_key, aoi_original = nil, nil, nil, nil
+local aoi_refresh_pending, aoi_applied_scale = false, nil
 
 local function number_at(g, obj, field)
   local ok, value = pcall(g.get, obj, field)
@@ -687,6 +690,81 @@ local function configured_pulse(ctx)
   return seconds
 end
 
+local function configured_aoi(ctx)
+  local enabled = ctx.setting("aoi_enabled", false) == true
+  local scale = ctx.setting("aoi_scale", 3.0)
+  if type(scale) ~= "number" then
+    scale = 3.0
+  end
+  if scale < 1.0 then
+    scale = 1.0
+  elseif scale > 10.0 then
+    scale = 10.0
+  end
+  return enabled, scale
+end
+
+local function release_aoi(g)
+  if aoi_cls ~= nil and aoi_original ~= nil then
+    local ok, cur = pcall(g.invoke, aoi_cls, "get_AOIRangeScale", {})
+    if not ok or type(cur) ~= "number" or math.abs(cur - aoi_original) > 0.001 then
+      pcall(g.invoke, aoi_cls, "set_AOIRangeScale", { "System.Single" }, aoi_original)
+      if aoi_inst ~= nil then
+        pcall(g.invoke, aoi_inst, "RefreshCurGetter", {})
+      end
+    end
+  end
+  aoi_applied_scale = nil
+  aoi_refresh_pending = false
+end
+
+local function sync_aoi(ctx, g)
+  local enabled, scale = configured_aoi(ctx)
+  if not enabled then
+    if aoi_applied_scale ~= nil then
+      release_aoi(g)
+    end
+    return nil
+  end
+  aoi_cls = aoi_cls or g.find("Lens.Gameplay.Modules.Azur", "WorldAOIMgr")
+  if not aoi_cls then
+    return nil
+  end
+  local okc, current = pcall(g.invoke, aoi_cls, "get_AOIRangeScale", {})
+  if not okc or type(current) ~= "number" then
+    return nil
+  end
+  if aoi_original == nil then
+    aoi_original = current
+  end
+  local inst, key = nil, nil
+  if world_type then
+    local oka, val = pcall(g.invoke, world_type, "get_AOI", {})
+    if oka and val ~= nil then
+      local hash = stamp_of(g, val)
+      if hash then
+        inst, key = val, hash
+      end
+    end
+  end
+  if key ~= aoi_key then
+    aoi_inst, aoi_key = inst, key
+    aoi_refresh_pending = inst ~= nil
+  end
+  if math.abs(current - scale) > 0.001 then
+    local applied = pcall(g.invoke, aoi_cls, "set_AOIRangeScale", { "System.Single" }, scale)
+    if not applied then
+      return aoi_applied_scale
+    end
+    aoi_refresh_pending = aoi_inst ~= nil
+  end
+  if aoi_refresh_pending and aoi_inst ~= nil then
+    aoi_refresh_pending = not pcall(g.invoke, aoi_inst, "RefreshCurGetter", {})
+  end
+  aoi_applied_scale = scale
+  return scale
+end
+
 -- 把管理器上的两个距离字段恢复到接管前的值；只在不一致时写一次。
 local function release(g)
   if not baseline then
@@ -713,6 +791,8 @@ end
 
 function mod.on_start(ctx)
   world_type, camera_type, lua_mgr_type, worldmap_table_type, target, target_tag, baseline, scene_seen = nil, nil, nil, nil, nil, nil, nil, nil
+  aoi_cls, aoi_inst, aoi_key, aoi_original = nil, nil, nil, nil
+  aoi_refresh_pending, aoi_applied_scale = false, nil
   pulse_left, since_sample = 0, 0
   since_count, special_now = 0, nil
   special_list, target_hint = {}, nil
@@ -736,6 +816,10 @@ function mod.on_tick(ctx, dt)
     if baseline then
       release(ctx.game)
     end
+    if aoi_applied_scale ~= nil then
+      release_aoi(ctx.game)
+    end
+    aoi_inst, aoi_key = nil, nil
     drop_target()
     scene_seen = nil
     return
@@ -893,12 +977,15 @@ function mod.on_tick(ctx, dt)
     scan_blocked = false
   end
 
+  local active_aoi = sync_aoi(ctx, g)
+  local aoi_tag = active_aoi and string.format(" · AOI x%.1f", active_aoi) or ""
+
   if pinned then
-    ctx.report("active", status_with_count("常驻：特殊奇波 " .. meters .. "m（内存=" .. tostring(actual) .. "，按 F9 回安全脉冲）", special_now, target_hint))
+    ctx.report("active", status_with_count("常驻：特殊奇波 " .. meters .. "m（内存=" .. tostring(actual) .. "，按 F9 回安全脉冲）" .. aoi_tag, special_now, target_hint))
   elseif pulse_left > 0 then
-    ctx.report("active", status_with_count(string.format("脉冲扫描中：%.1fs 后还原 %d（内存=%s）", pulse_left, BASE_OUTER, tostring(actual)), special_now, target_hint))
+    ctx.report("active", status_with_count(string.format("脉冲扫描中：%.1fs 后还原 %d（内存=%s）", pulse_left, BASE_OUTER, tostring(actual)) .. aoi_tag, special_now, target_hint))
   else
-    ctx.report("active", status_with_count("待机：已还原 " .. BASE_OUTER .. "（内存=" .. tostring(actual) .. "，按 V 扫 " .. configured_pulse(ctx) .. " 秒 / F9 常驻）", special_now, target_hint))
+    ctx.report("active", status_with_count("待机：已还原 " .. BASE_OUTER .. "（内存=" .. tostring(actual) .. "，按 V 扫 " .. configured_pulse(ctx) .. " 秒 / F9 常驻）" .. aoi_tag, special_now, target_hint))
   end
 end
 
@@ -906,7 +993,10 @@ function mod.on_stop(ctx)
   if baseline then
     release(ctx.game)
   end
+  release_aoi(ctx.game)
   world_type, camera_type, lua_mgr_type, worldmap_table_type, target, target_tag, baseline, scene_seen = nil, nil, nil, nil, nil, nil, nil, nil
+  aoi_cls, aoi_inst, aoi_key, aoi_original = nil, nil, nil, nil
+  aoi_refresh_pending, aoi_applied_scale = false, nil
   special_list, target_hint = {}, nil
   seen_ids, prev_count = {}, nil
   pulse_left, scan_blocked = 0, true
