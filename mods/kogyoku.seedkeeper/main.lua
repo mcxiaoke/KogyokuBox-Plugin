@@ -590,10 +590,10 @@ end
 
 local function next_warehouse_action(st, plan)
   local desired_set = plan.desired_set
-  local wh_seen = {}
+  local wh_by_id = {}
   for _, e in ipairs(st.warehouse) do
-    if desired_set[e.id] and not wh_seen[e.id] then
-      wh_seen[e.id] = true
+    if desired_set[e.id] and not wh_by_id[e.id] then
+      wh_by_id[e.id] = e
     else
       -- 不在目标集合内、或同类型重复槽位：退回背包
       return {
@@ -603,16 +603,29 @@ local function next_warehouse_action(st, plan)
       }
     end
   end
+  -- 先把仓库里还没有的种子类型补成新槽位。
   for _, id in ipairs(plan.desired_ids) do
-    if not wh_seen[id] then
+    if not wh_by_id[id] then
       local bag = st.bag_by_id[id]
       if bag and bag.num > 0 then
         return {
-          kind = "add", key = "add:" .. tostring(id),
+          kind = "add", key = "add:" .. tostring(id) .. ":0",
           item_id = id, item_num = bag.num, guid = 0,
           text = string.format("补入种子 %s ×%d", bag.name ~= "" and bag.name or tostring(id), bag.num),
         }
       end
+    end
+  end
+  -- 再把背包里同类型的种子合并到已有槽位（带槽位 guid 的 HoawtAdd 由服务端叠加数量）。
+  for _, id in ipairs(plan.desired_ids) do
+    local slot = wh_by_id[id]
+    local bag = st.bag_by_id[id]
+    if slot and bag and bag.num > 0 then
+      return {
+        kind = "add", key = "add:" .. tostring(id) .. ":" .. tostring(slot.guid),
+        item_id = id, item_num = bag.num, guid = slot.guid,
+        text = string.format("补入种子 %s ×%d", bag.name ~= "" and bag.name or tostring(id), bag.num),
+      }
     end
   end
   -- 集合一致后检查顺序，按优先级冒泡交换。
@@ -701,7 +714,7 @@ local function send_action(ctx, g, action)
   elseif action.kind == "claim" then
     expr = "claim()"
   elseif action.kind == "add" then
-    expr = string.format("operate(1,%d,%d,0)", action.item_id, action.item_num)
+    expr = string.format("operate(1,%d,%d,%d)", action.item_id, action.item_num, tonumber(action.guid) or 0)
   elseif action.kind == "del" then
     expr = string.format("operate(2,%d,%d,%d)", action.item_id, action.item_num, action.guid)
   elseif action.kind == "exchange" then

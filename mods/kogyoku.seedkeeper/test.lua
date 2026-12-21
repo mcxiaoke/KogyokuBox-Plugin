@@ -17,6 +17,7 @@ local META = {
   [310027] = { crop = 6, star = 2, name = "红茄" },
   [310030] = { crop = 6, star = 5, name = "红茄" },
   [310016] = { crop = 4, star = 1, name = "新月薯" },
+  [310017] = { crop = 4, star = 2, name = "新月薯" },
   [310020] = { crop = 4, star = 5, name = "新月薯" },
   [310006] = { crop = 2, star = 1, name = "丰盈玉米" },
   [310031] = { crop = 9, star = 1, name = "水灵瓜" },
@@ -147,8 +148,15 @@ local function new_env(opts)
             if (state.bag[item] or 0) < num then return { "0|bag-short" } end
             state.bag[item] = state.bag[item] - num
             if state.bag[item] <= 0 then state.bag[item] = nil end
-            state.warehouse[#state.warehouse + 1] = { id = item, num = num, guid = state.next_guid }
-            state.next_guid = state.next_guid + 1
+            if guid > 0 then
+              -- 带槽位 guid 的添加：叠加到已有槽位数量，不新建槽位。
+              local _, slot = wh_find(guid)
+              if not slot then return { "0|slot-missing" } end
+              slot.num = slot.num + num
+            else
+              state.warehouse[#state.warehouse + 1] = { id = item, num = num, guid = state.next_guid }
+              state.next_guid = state.next_guid + 1
+            end
             return { "1" }
           else
             state.calls.del = state.calls.del + 1
@@ -475,6 +483,20 @@ do
     ticks(ctx, 2.0)
     return same_list(wh_ids(st), { 310001 })
   end)())
+end
+
+-- 14. 仓库已有同类型目标种子时，背包里的额外种子应叠加到已有槽位
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    warehouse = { { 310017, 3, 901 } }, -- 新月薯 2★ 已有 3 颗
+    bag = { [310017] = 4 },             -- 背包还有 4 颗同类型
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 3.0)
+  check("同类型种子叠加到已有槽位且不新建重复槽位",
+    #st.warehouse == 1 and st.warehouse[1].guid == 901 and st.warehouse[1].num == 7)
+  check("背包中的同类种子已全部补入", (st.bag[310017] or 0) == 0)
 end
 
 if failed > 0 then
