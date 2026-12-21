@@ -16,6 +16,11 @@ local DEFAULT_TARGETS = "1,8,6,4"
 local GAME_HELPER_SRC = [[
 local M = {}
 local seed_tpl_cache = nil
+local meta_cache = {}
+local meta_pending = {}
+local meta_pending_set = {}
+local meta_pending_head = 1
+local META_CHUNK = 8
 
 local function seed_lua_tpl()
   if seed_tpl_cache == nil then
@@ -25,7 +30,7 @@ local function seed_lua_tpl()
   return seed_tpl_cache or nil
 end
 
-local function cfg_for_item(itemId)
+local function read_meta(itemId)
   itemId = tonumber(itemId) or 0
   if itemId <= 0 then return nil end
   local ok, row = pcall(function()
@@ -57,7 +62,40 @@ local function cfg_for_item(itemId)
   if cid <= 0 then
     pcall(function() cid = tonumber(row:get_cropID()) or 0 end)
   end
-  return cid, star, name
+  if cid and cid > 0 then
+    return { crop_id = cid, star = star or 0, name = name or "" }
+  end
+  return false
+end
+
+local function queue_meta(itemId)
+  itemId = tonumber(itemId) or 0
+  if itemId <= 0 then return end
+  if meta_cache[itemId] == nil and not meta_pending_set[itemId] then
+    meta_pending_set[itemId] = true
+    meta_pending[#meta_pending + 1] = itemId
+  end
+end
+
+-- 每次 state 调用最多解析 META_CHUNK 个新物品 ID，避免一次遍历上百个背包物品触发 100ms 预算上限。
+local function resolve_pending_meta()
+  local resolved = 0
+  while meta_pending_head <= #meta_pending and resolved < META_CHUNK do
+    local id = meta_pending[meta_pending_head]
+    meta_pending[meta_pending_head] = nil
+    meta_pending_head = meta_pending_head + 1
+    meta_pending_set[id] = nil
+    if meta_cache[id] == nil then
+      meta_cache[id] = read_meta(id)
+    end
+    resolved = resolved + 1
+  end
+  if meta_pending_head > #meta_pending then
+    meta_pending = {}
+    meta_pending_set = {}
+    meta_pending_head = 1
+  end
+  return meta_pending_head <= #meta_pending
 end
 
 local function field_house()
@@ -70,31 +108,41 @@ local function field_house()
   local found = nil
   while e:MoveNext() do
     local b = e.Current.Value
-    local okF, isField = pcall(function() return b:IsFieldHouseBuild() end)
-    if okF and isField then found = b; break end
+    if b.auto ~= nil then
+      local okF, isField = pcall(function() return b:IsFieldHouseBuild() end)
+      if okF and isField then found = b; break end
+    end
   end
   pcall(function() e:Dispose() end)
   return found, dict
 end
 
 function M.state()
-  local out = {}
-  local function add(s) out[#out + 1] = s end
   if type(L_HomeStore) ~= "table" or C_BagMgr == nil then
     return "ERR|no-store"
   end
   local fh, dict = field_house()
   if fh == nil then return "ERR|no-field-house" end
 
-  local max_slots = 12
-  pcall(function()
-    local v = tonumber(CS.Lens.Gameplay.UI.PageHomeCropBox.MaxBoxItemCount)
-    if v and v > 0 then max_slots = v end
-  end)
-  add(string.format("F|%d|%d", tonumber(fh.guid) or 0, max_slots))
+  -- 一次遍历 BuildDatas：同时收集成熟作物与种子仓原始条目。
+  local mature = {}
+  if dict ~= nil then
+    local e = dict:GetEnumerator()
+    while e:MoveNext() do
+      local b = e.Current.Value
+      local crop = b.crop
+      if crop ~= nil then
+        local st = tostring(crop.state)
+        local stn = tonumber(st:match("(%d+)%s*$")) or 0
+        if stn == 4 then mature[#mature + 1] = tonumber(b.guid) or 0 end
+      end
+    end
+    pcall(function() e:Dispose() end)
+  end
 
-  local auto = fh.auto
+  local wraw = {}
   local reward_count = 0
+  local auto = fh.auto
   if auto ~= nil then
     pcall(function() reward_count = tonumber(auto.rewards.Count) or 0 end)
     local seeds = auto.seeds
@@ -105,55 +153,59 @@ function M.state()
         local ok, s = pcall(function() return seeds[i] end)
         if ok and s ~= nil then
           local id = tonumber(s.itemId) or 0
-          local num = tonumber(s.itemNum) or 0
-          local guid = tonumber(s.guid) or 0
-          local cid, star, name = cfg_for_item(id)
           if id > 0 then
-            add(string.format("W|%d|%d|%d|%d|%d|%s", id, num, guid, cid or 0, star or 0, name or ""))
+            wraw[#wraw + 1] = { id = id, num = tonumber(s.itemNum) or 0, guid = tonumber(s.guid) or 0 }
+            queue_meta(id)
           end
         end
       end
     end
   end
-  add("R|" .. tostring(reward_count))
 
-  -- 只需要成熟作物（state == 4），减少状态文本体积。
-  if dict ~= nil then
-    local e = dict:GetEnumerator()
-    while e:MoveNext() do
-      local b = e.Current.Value
-      local crop = b.crop
-      if crop ~= nil then
-        local st = tostring(crop.state)
-        local stn = tonumber(st:match("(%d+)%s*$")) or 0
-        if stn == 4 then
-          add(string.format("H|%d", tonumber(b.guid) or 0))
-        end
-      end
-    end
-    pcall(function() e:Dispose() end)
-  end
-
-  -- 背包种子（含全部星级，按 GetConfigByItemId 识别）。
+  local bag_ids = {}
   local okD, bd = pcall(function() return C_BagMgr:getAllItem() end)
   if okD and bd ~= nil then
     local e = bd:GetEnumerator()
     while e:MoveNext() do
       local id = tonumber(e.Current.Key) or 0
       if id > 0 then
-        local cid, star, name = cfg_for_item(id)
-        if cid and cid > 0 then
-          local num = 0
-          pcall(function() num = tonumber(C_BagMgr:getItemNumByItemId(id)) or 0 end)
-          if num > 0 then
-            add(string.format("B|%d|%d|%d|%d|%s", id, num, cid, star or 0, name or ""))
-          end
-        end
+        bag_ids[#bag_ids + 1] = id
+        queue_meta(id)
       end
     end
     pcall(function() e:Dispose() end)
   end
 
+  if resolve_pending_meta() then
+    return string.format("INIT|%d", math.max(0, #meta_pending - meta_pending_head + 1))
+  end
+
+  local out = {}
+  local function add(s) out[#out + 1] = s end
+  local max_slots = 12
+  pcall(function()
+    local v = tonumber(CS.Lens.Gameplay.UI.PageHomeCropBox.MaxBoxItemCount)
+    if v and v > 0 then max_slots = v end
+  end)
+  add(string.format("F|%d|%d", tonumber(fh.guid) or 0, max_slots))
+  for _, w in ipairs(wraw) do
+    local meta = meta_cache[w.id]
+    if meta then
+      add(string.format("W|%d|%d|%d|%d|%d|%s", w.id, w.num, w.guid, meta.crop_id, meta.star, meta.name))
+    end
+  end
+  add("R|" .. tostring(reward_count))
+  for _, guid in ipairs(mature) do add("H|" .. tostring(guid)) end
+  for _, id in ipairs(bag_ids) do
+    local meta = meta_cache[id]
+    if meta then
+      local num = 0
+      pcall(function() num = tonumber(C_BagMgr:getItemNumByItemId(id)) or 0 end)
+      if num > 0 then
+        add(string.format("B|%d|%d|%d|%d|%s", id, num, meta.crop_id, meta.star, meta.name))
+      end
+    end
+  end
   return table.concat(out, "\n")
 end
 
@@ -239,6 +291,7 @@ function M.exchange(guid1, guid2)
   return "1"
 end
 
+M._ver = 2
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
@@ -325,7 +378,7 @@ end
 
 local function ensure_helper(g)
   if helper_ready then
-    local chk = lua_exec(g, 'return package.loaded["__kogyoku_seedkeeper"] and "1" or "0"')
+    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; return (M and M._ver == 2) and "1" or "0"')
     if chk == "1" then return true end
     helper_ready = false
   end
@@ -346,10 +399,15 @@ local function parse_state(raw)
   local st = {
     field_guid = 0, max_slots = DEFAULT_MAX_SLOTS, warehouse = {}, bag = {}, bag_by_id = {},
     rewards = 0, mature = {}, mature_set = {}, warehouse_sig = "", full_sig = "",
-    error = nil,
+    error = nil, initializing = false, init_remaining = 0,
   }
   if type(raw) ~= "string" or raw == "" then
     st.error = "状态读取失败"
+    return st
+  end
+  if raw:sub(1, 5) == "INIT|" then
+    st.initializing = true
+    st.init_remaining = tonumber(raw:match("^INIT|(%d+)")) or 0
     return st
   end
   if raw:sub(1, 4) == "ERR|" then
@@ -704,6 +762,11 @@ function mod.on_tick(ctx, dt)
   if state.error then
     pending = nil
     report(ctx, "等待耕作小屋数据")
+    return
+  end
+  if state.initializing then
+    pending = nil
+    report(ctx, string.format("建立种子索引中（剩余 %d 项）", state.init_remaining))
     return
   end
 
