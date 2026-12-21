@@ -1,6 +1,6 @@
 -- kogyoku.seedkeeper / 种子仓托管
 -- 自动收获成熟作物、领取耕作小屋暂存奖励，并维护只含目标种子的 12 格种子仓库。
--- 排序规则：全局星级优先（可配置高星优先或低星优先），同星按作物配置优先级；目标种子耗尽后才启用兜底作物。
+-- 排序规则：全局星级优先（可配置高星优先或低星优先，无星级按 1★ 同档），同星按作物配置优先级；目标种子耗尽后才启用兜底作物。
 
 local mod = { manages_status = true }
 
@@ -574,11 +574,18 @@ local function collect_types(st)
   return types
 end
 
+-- 无星级作物（cropStar=0，如云棉、月麻）与 1★ 同档参与排序：
+-- 高星优先时排在 2★ 及以上之后，低星优先时与 1★ 同属最低档；同档再按作物配置列表顺序，
+-- 因此把云棉放在列表里 1★ 作物前面即可让它先于 1★ 水灵瓜、红萝、南瓜等播种。
+local function star_tier(star)
+  local n = tonumber(star) or 0
+  if n <= 0 then return 1 end
+  return n
+end
+
 local function priority_less(a, b, low_first)
-  local as, bs = tonumber(a.star) or 0, tonumber(b.star) or 0
+  local as, bs = star_tier(a.star), star_tier(b.star)
   if as ~= bs then
-    -- 未知星级（0）在两种模式下都放到最后，避免缺元数据时抢占最前。
-    if as <= 0 or bs <= 0 then return as > bs end
     if low_first then return as < bs end
     return as > bs
   end
@@ -620,7 +627,7 @@ local function build_plan(st, rules)
       desired_ids[#desired_ids + 1] = rec.id
       active_ids[#active_ids + 1] = rec.id
       desired_set[rec.id] = true
-      local star = tonumber(rec.star) or 0
+      local star = star_tier(rec.star)
       if min_target_star == nil or star < min_target_star then
         min_target_star = star
       end
@@ -635,12 +642,12 @@ local function build_plan(st, rules)
       for _, rec in ipairs(fallback_list) do
         if kept >= slots_left then break end
         if rec.in_wh then
-          local fstar = tonumber(rec.star) or 0
+          local fstar = star_tier(rec.star)
           local can_keep
           if low_first then
             can_keep = true
           else
-            can_keep = (min_target_star ~= nil and min_target_star > 0 and fstar > 0 and fstar <= min_target_star)
+            can_keep = (min_target_star ~= nil and fstar <= min_target_star)
           end
           if can_keep then
             desired_ids[#desired_ids + 1] = rec.id

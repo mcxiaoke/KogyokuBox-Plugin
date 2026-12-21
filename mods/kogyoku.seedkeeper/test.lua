@@ -27,6 +27,10 @@ local META = {
   [310032] = { crop = 9, star = 2, name = "水灵瓜" },
   [310033] = { crop = 9, star = 3, name = "水灵瓜" },
   [310046] = { crop = 10, star = 1, name = "金沙南瓜" },
+  [310011] = { crop = 3, star = 1, name = "脆心红萝" },
+  [310012] = { crop = 3, star = 2, name = "脆心红萝" },
+  [310901] = { crop = 11, star = 0, name = "月麻" },
+  [310902] = { crop = 12, star = 0, name = "云棉" },
 }
 
 local function new_env(opts)
@@ -643,6 +647,40 @@ do
   ticks(ctx, 4.0)
   local ids = wh_ids(st)
   check("低星优先回流目标零退仓且放第 1 位", ids[1] == 310016 and #ids == 3 and st.calls.del == 0)
+end
+
+-- 21. 无星级作物（云棉/月麻）按 1★ 同档参与排序：放在列表里 1★ 作物前面时先于所有 1★ 作物，2★ 及以上仍优先
+do
+  local function fallback_case(star_priority)
+    local ctx, st = new_env({
+      target_crops = "",
+      fallback_crops = "12,2,3,10,9,11", -- 云棉 → 玉米 → 红萝 → 南瓜 → 水灵瓜 → 月麻
+      star_priority = star_priority,
+      bag = {
+        [310902] = 1, -- 云棉 0★
+        [310901] = 1, -- 月麻 0★
+        [310006] = 1, -- 玉米 1★
+        [310007] = 1, -- 玉米 2★
+        [310011] = 1, -- 红萝 1★
+        [310046] = 1, -- 南瓜 1★
+        [310031] = 1, -- 水灵瓜 1★
+        [310032] = 1, -- 水灵瓜 2★
+      },
+    })
+    mod.on_start(ctx)
+    ticks(ctx, 30.0)
+    return wh_ids(st)
+  end
+  check("高星优先时无星云棉同 1★ 档且按列表顺序排在所有 1★ 作物前",
+    same_list(fallback_case("high"), {
+      310007, 310032,                   -- 2★：玉米、水灵瓜
+      310902, 310006, 310011, 310046, 310031, 310901, -- 1★ 档：云棉、玉米、红萝、南瓜、水灵瓜、月麻
+    }))
+  check("低星优先时无星云棉同样进入 1★ 档并按列表顺序排最前",
+    same_list(fallback_case("low"), {
+      310902, 310006, 310011, 310046, 310031, 310901, -- 1★ 档
+      310007, 310032,                   -- 2★：玉米、水灵瓜
+    }))
 end
 
 if failed > 0 then
