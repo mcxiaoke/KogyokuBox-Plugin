@@ -6,6 +6,7 @@
 local mod = { manages_status = true }
 
 local DEFAULT_SCAN_VK, DEFAULT_PIN_VK = 0x56, 0x78 -- 默认 V / F9
+local STATE_FILE = "known_targets.txt"
 local BASE_OUTER, BASE_HUD = 1225, 100
 local AUTO_SCAN_SEC = 3.0
 local SAMPLE_GAP = 0.25
@@ -25,6 +26,7 @@ local since_count, special_now = 0, nil
 local special_list, target_hint = {}, nil
 local seen_ids, prev_count = {}, nil
 local known_by_world = {}
+local state_loaded = false
 local camera_type
 local lua_mgr_type
 local worldmap_table_type
@@ -232,8 +234,21 @@ local function hud_target_positions(g, manager)
 end
 
 local function current_world_id(g, world_cls)
+  -- 优先读取 AzurWorld.Instance.CurWorldId；家园(701) 等场景下 proxyCenter.curProxy
+  -- 可能仍保留主城世界 id，不能用它区分当前地图。
+  local oki, inst = pcall(g.invoke, world_cls, "get_Instance", {})
+  if oki and inst then
+    local okc, cid = pcall(g.invoke, inst, "get_CurWorldId", {})
+    if okc and type(cid) == "number" and cid > 0 then
+      return cid
+    end
+  end
   local okp, pc = pcall(g.invoke, world_cls, "get_proxyCenter", {})
   if okp and pc then
+    local okcw, cw = pcall(g.invoke, pc, "get_curWorldId", {})
+    if okcw and type(cw) == "number" and cw > 0 then
+      return cw
+    end
     local okcp, cp = pcall(g.get, pc, "curProxy")
     if okcp and cp then
       local wid = number_at(g, cp, "<worldId>k__BackingField")
@@ -243,6 +258,126 @@ local function current_world_id(g, world_cls)
     end
   end
   return 0
+end
+
+local function format_state_number(v)
+  if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+    return "0"
+  end
+  return string.format("%.3f", v)
+end
+
+local function clean_state_text(v)
+  return tostring(v or ""):gsub("[\t\r\n]", " ")
+end
+
+-- 把已经发现并缓存过的特殊奇波坐标按地图写入 state/kibo.hudrange/known_targets.txt，
+-- 使用「一行一个目标」的 TSV 格式，方便跨游戏重启保留发现记录。
+local function save_known_state(ctx)
+  if not ctx or type(ctx.write_state) ~= "function" then return end
+  local lines = { "# kogyoku.hudrange known targets v1" }
+  local wids = {}
+  for wid, known in pairs(known_by_world) do
+    if type(wid) == "number" and wid > 0 and type(known) == "table" and next(known) ~= nil then
+      wids[#wids + 1] = wid
+    end
+  end
+  table.sort(wids)
+  for _, wid in ipairs(wids) do
+    local known = known_by_world[wid]
+    local oids = {}
+    for oid, e in pairs(known) do
+      if type(oid) == "number" and oid > 0 and type(e) == "table"
+        and type(e.x) == "number" and type(e.y) == "number" and type(e.z) == "number" then
+        oids[#oids + 1] = oid
+      end
+    end
+    table.sort(oids)
+    for _, oid in ipairs(oids) do
+      local e = known[oid]
+      lines[#lines + 1] = table.concat({
+        tostring(wid), tostring(oid),
+        clean_state_text(e.kind or "特殊"), clean_state_text(e.name or ""),
+        e.name_exact and "1" or "0",
+        format_state_number(e.x), format_state_number(e.y), format_state_number(e.z),
+      }, "\t")
+    end
+  end
+  pcall(ctx.write_state, STATE_FILE, table.concat(lines, "\n") .. "\n")
+end
+
+local function split_state_fields(line)
+  local fields, start = {}, 1
+  while true do
+    local pos = line:find("\t", start, true)
+    if not pos then
+      fields[#fields + 1] = line:sub(start)
+      break
+    end
+    fields[#fields + 1] = line:sub(start, pos - 1)
+    start = pos + 1
+  end
+  return fields
+end
+
+local function read_state_file(g)
+  lua_mgr_type = lua_mgr_type or g.find("Lens.Framework.Managers", "LuaManager")
+  if not lua_mgr_type then return nil end
+  local ok_started, started = pcall(g.invoke, lua_mgr_type, "IsLuaStarted", {})
+  if not ok_started or started ~= true then return nil end
+  local code = [==[
+    local ok, text = pcall(function()
+      local sep = "\\"
+      local base = CS.System.Environment.GetFolderPath(CS.System.Environment.SpecialFolder.LocalApplicationData)
+      local path = base .. sep .. "KogyokuBox" .. sep .. "plugins" .. sep .. "pets" .. sep .. "live" .. sep
+        .. "runtime" .. sep .. "state" .. sep .. "kibo.hudrange" .. sep .. "known_targets.txt"
+      if not CS.System.IO.File.Exists(path) then return "" end
+      return CS.System.IO.File.ReadAllText(path)
+    end)
+    return ok and tostring(text or "") or ""
+  ]==]
+  local ok, arr = pcall(g.invoke, lua_mgr_type, "DoString", { "System.String" }, code)
+  if not ok or not arr then return nil end
+  local okv, val = pcall(g.invoke, arr, "GetValue", { "System.Int32" }, 0)
+  if not okv or type(val) ~= "string" then return nil end
+  return val
+end
+
+-- 启动后从本地状态文件恢复各大地图的发现记录；内存里已有的更新数据优先。
+local function load_known_state(ctx, g)
+  local raw = read_state_file(g)
+  if raw == nil then return false end
+  local count = 0
+  for line in raw:gmatch("[^\r\n]+") do
+    if line ~= "" and line:sub(1, 1) ~= "#" then
+      local f = split_state_fields(line)
+      local wid = tonumber(f[1])
+      local oid = tonumber(f[2])
+      local x = tonumber(f[6])
+      local y = tonumber(f[7])
+      local z = tonumber(f[8])
+      if wid and wid > 0 and oid and oid > 0 and x and y and z then
+        local known = known_by_world[wid]
+        if not known then
+          known = {}
+          known_by_world[wid] = known
+        end
+        if not known[oid] then
+          local name = f[4]
+          if name == "" then name = nil end
+          known[oid] = {
+            id = oid, kind = (f[3] ~= "" and f[3] or "特殊"), name = name,
+            name_exact = f[5] == "1", name_ver = 4, x = x, y = y, z = z,
+          }
+          count = count + 1
+        end
+      end
+    end
+  end
+  if count > 0 and ctx and type(ctx.log) == "function" then
+    ctx.log(string.format("loaded %d persisted special target(s)", count))
+  end
+  return true
 end
 
 local function clean_lang_name(raw)
@@ -489,6 +624,9 @@ local function capture_hud_targets(ctx, g, manager, world_cls)
       end
     end
   end
+  if added then
+    save_known_state(ctx)
+  end
   return added
 end
 
@@ -529,6 +667,9 @@ local function scan_server_specials(ctx, g, manager, world_cls)
     known_by_world[wid] = known
   end
 
+  local dirty = false
+  local scanned_count = 0
+  local seen_oids = {}
   local hud_pos = hud_target_positions(g, manager)
   for oid, pos in pairs(hud_pos) do
     local okhv, hv = pcall(g.invoke, manager, "hadVaildSpecialMon", { "System.Int32", "System.Boolean" }, oid, false)
@@ -540,6 +681,7 @@ local function scan_server_specials(ctx, g, manager, world_cls)
         local kind, name, exact = lookup_server_kind(g, world_cls, wid, oid, pos.cid)
         if kind then
           known[oid] = { id = oid, kind = kind, name = name, name_ver = 4, name_exact = exact, x = pos.x, y = pos.y, z = pos.z }
+          dirty = true
           if ctx and ctx.log then
             ctx.log(string.format("cached HUD target world=%d oid=%s kind=%s name=%s exact=%s pos=(%.1f,%.1f,%.1f)", wid, tostring(oid), kind, tostring(name or ""), tostring(exact), pos.x, pos.y, pos.z))
           end
@@ -555,7 +697,9 @@ local function scan_server_specials(ctx, g, manager, world_cls)
     end
     local okcur, obj = pcall(g.invoke, en, "get_Current", {})
     if okcur and obj then
+      scanned_count = scanned_count + 1
       local oid = number_at(g, obj, "objectId")
+      if oid then seen_oids[oid] = true end
       local oksd, sd = pcall(g.get, obj, "_syncData")
       if oksd and sd ~= nil then
         local st = number_at(g, sd, "<SpecialType>k__BackingField") or 0
@@ -577,6 +721,7 @@ local function scan_server_specials(ctx, g, manager, world_cls)
           if not valid then
             if oid and known[oid] then
               known[oid] = nil
+              dirty = true
               if ctx and ctx.log then
                 ctx.log(string.format("removed target world=%d oid=%s reason=invalid", wid, tostring(oid)))
               end
@@ -584,6 +729,7 @@ local function scan_server_specials(ctx, g, manager, world_cls)
           elseif oid then
             local is_new = known[oid] == nil
             local entry = known[oid] or { id = oid }
+            local old_kind, old_name, old_exact = entry.kind, entry.name, entry.name_exact
             entry.kind = special_kind_label(st, ci)
             if entry.name_ver ~= 4 or not entry.name_exact then
               local tip_cid = hud_pos[oid] and hud_pos[oid].cid or 0
@@ -593,6 +739,9 @@ local function scan_server_specials(ctx, g, manager, world_cls)
               end
               entry.name_exact = exact
               entry.name_ver = 4
+            end
+            if is_new or entry.kind ~= old_kind or entry.name ~= old_name or entry.name_exact ~= old_exact then
+              dirty = true
             end
             if hud_pos[oid] then
               entry.x, entry.y, entry.z = hud_pos[oid].x, hud_pos[oid].y, hud_pos[oid].z
@@ -624,12 +773,29 @@ local function scan_server_specials(ctx, g, manager, world_cls)
           end
         elseif oid and known[oid] then
           known[oid] = nil
+          dirty = true
           if ctx and ctx.log then
             ctx.log(string.format("removed target world=%d oid=%s reason=normal", wid, tostring(oid)))
           end
         end
       end
     end
+  end
+
+  -- 当前地图的完整服务器对象列表已读出时，清理本地残留但服务端已不存在的旧目标。
+  if scanned_count > 0 then
+    for oid, _ in pairs(known) do
+      if not seen_oids[oid] and not hud_pos[oid] then
+        known[oid] = nil
+        dirty = true
+        if ctx and ctx.log then
+          ctx.log(string.format("removed target world=%d oid=%s reason=missing", wid, tostring(oid)))
+        end
+      end
+    end
+  end
+  if dirty then
+    save_known_state(ctx)
   end
 
   local list = {}
@@ -906,6 +1072,7 @@ function mod.on_start(ctx)
   else
     known_by_world = {}
   end
+  state_loaded = false
   pinned = ctx.setting("always_on", false) == true
   -- 工具箱点开关时会写一个带序号的 command，运行时按它切换常驻；
   -- 常驻快捷键仍然只在游戏内切换，不会去改配置文件。
@@ -926,6 +1093,10 @@ function mod.on_tick(ctx, dt)
     drop_target()
     scene_seen = nil
     return
+  end
+
+  if not state_loaded then
+    state_loaded = load_known_state(ctx, ctx.game)
   end
 
   local step = math.min(math.max(dt or 0, 0), 0.5)
@@ -1098,6 +1269,9 @@ function mod.on_tick(ctx, dt)
 end
 
 function mod.on_stop(ctx)
+  if state_loaded then
+    save_known_state(ctx)
+  end
   if baseline then
     release(ctx.game)
   end

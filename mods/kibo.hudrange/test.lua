@@ -12,8 +12,23 @@ local function new_ctx(opts)
   local aoi = { scale = 1.0, refreshes = 0, tag = 21 }
   local keys = {}
   local writes = 0
+  local state_files = opts.state_files or {}
+  local records = opts.records or {}
+  local lua_mgr = { tag = "LuaManager" }
+  local svc = { map = { m_Server = { m_ObjectServerDatas = { values = {} } } } }
+  local map_svc = svc.map
+  local srv = map_svc.m_Server
+  local dict = srv.m_ObjectServerDatas
+  local vals = { enum = true }
+  local en = { idx = 0 }
+  local function find_record(oid)
+    for _, rec in ipairs(records) do
+      if rec.objectId == oid then return rec end
+    end
+  end
   local g = {
     find = function(ns, name)
+      if name == "LuaManager" then return lua_mgr end
       if name == "WorldAOIMgr" then return aoi end
       return world
     end,
@@ -23,6 +38,10 @@ local function new_ctx(opts)
     if field == "m_MainScreenOuterDistanceSqr" then return obj.outer end
     if field == "m_MainScreenHudDistanceSqr" then return obj.hud end
     if field == "m_MainScreenTipsTargets" then return { Count = obj.count } end
+    if obj == svc and field == "map" then return map_svc end
+    if obj == map_svc and field == "m_Server" then return srv end
+    if obj == srv and field == "m_ObjectServerDatas" then return dict end
+    if type(obj) == "table" and obj[field] ~= nil then return obj[field] end
   end
   function g.set(obj, field, value)
     writes = writes + 1
@@ -33,10 +52,30 @@ local function new_ctx(opts)
     if method == "get_SpecialMonsterHudManager" then return manager end
     if method == "GetHashCode" then return obj.tag end
     if method == "get_Instance" then return world end
+    if method == "get_CurWorldId" and obj == world then return opts.world_id or 101 end
     if method == "get_AOI" then return aoi end
     if method == "get_AOIRangeScale" then return aoi.scale end
     if method == "set_AOIRangeScale" then aoi.scale = val; return true end
     if method == "RefreshCurGetter" then aoi.refreshes = aoi.refreshes + 1; return true end
+    if obj == world and method == "get_service" then return svc end
+    if obj == dict and method == "get_Values" then return vals end
+    if obj == vals and method == "GetEnumerator" then en.idx = 0; return en end
+    if obj == en and method == "MoveNext" then
+      en.idx = en.idx + 1
+      return en.idx <= #records
+    end
+    if obj == en and method == "get_Current" then return records[en.idx] end
+    if obj == dict and method == "get_Item" then return find_record(val) end
+    if obj == manager and method == "hadVaildSpecialMon" then return true end
+    if obj == lua_mgr and method == "IsLuaStarted" then return true end
+    if obj == lua_mgr and method == "DoString" then
+      local code = tostring(val or "")
+      if code:find("known_targets.txt", 1, true) then
+        return { state_files["known_targets.txt"] or "" }
+      end
+      return { "" }
+    end
+    if method == "GetValue" then return obj[1] end
   end
   local settings = {
     range_m = 5000,
@@ -48,6 +87,7 @@ local function new_ctx(opts)
   local ctx
   ctx = {
     game = g,
+    session = {},
     world_ready = function() return opts.ready ~= false end,
     key_down = function(vk) return keys[vk] == true end,
     setting = function(key, default)
@@ -55,8 +95,10 @@ local function new_ctx(opts)
       return settings[key]
     end,
     report = function(state, message) ctx.last = message end,
+    write_state = function(name, text) state_files[name] = text end,
+    log = function(message) ctx.logs = (ctx.logs or "") .. tostring(message) .. "\n" end,
   }
-  return ctx, manager, keys, function() return writes end, settings, aoi
+  return ctx, manager, keys, function() return writes end, settings, aoi, state_files
 end
 
 local function ticks(ctx, seconds)
@@ -213,6 +255,71 @@ keys8[0x11] = false
 ticks(ctx8, 0.4)
 check("再次按 Ctrl+Z 关闭常驻并还原", manager8.outer == 1225)
 mod.on_stop(ctx8)
+
+-- 11. 特殊奇波发现记录持久化到 known_targets.txt，重启后恢复，服务端失效/变普通后清理
+local function make_special_record(oid, st, x, y, z)
+  return {
+    objectId = oid, active = true, complete = false,
+    _syncData = {
+      ["<SpecialType>k__BackingField"] = st,
+      ["<SpecialValue>k__BackingField"] = 0,
+      ["<ColorfulId>k__BackingField"] = 0,
+    },
+    hasBornPositionSet = true,
+    bornPosition = { x = x, y = y, z = z },
+  }
+end
+
+local function ticks_with(m, ctx, seconds)
+  local left = seconds
+  while left > 0 do
+    m.on_tick(ctx, 0.1)
+    left = left - 0.1
+  end
+end
+
+local function new_mod()
+  return assert(loadfile(path))()
+end
+
+do
+  local shared_files = {}
+  local mod9 = new_mod()
+  local ctx9 = new_ctx({
+    world_id = 103,
+    records = { make_special_record(6500999, 5, 12.5, 34.5, -56.5) },
+    state_files = shared_files,
+  })
+  mod9.on_start(ctx9)
+  ticks_with(mod9, ctx9, 1.0)
+  local saved = shared_files["known_targets.txt"] or ""
+  check("发现特殊奇波后写入本地 known_targets.txt",
+    saved:find("103\t6500999\t闪光星彩\t", 1, true) ~= nil and saved:find("12.500\t34.500\t-56.500", 1, true) ~= nil)
+
+  -- 模拟游戏重启：新的模组实例从状态文件恢复缓存，尚未扫描到目标时也不清空
+  local mod10 = new_mod()
+  local ctx10 = new_ctx({ world_id = 103, records = {}, state_files = shared_files })
+  mod10.on_start(ctx10)
+  ticks_with(mod10, ctx10, 0.5)
+  local restored = ctx10.session.known_by_world and ctx10.session.known_by_world[103]
+  local target = restored and restored[6500999]
+  check("重启后从本地文件恢复特殊奇波记录",
+    target ~= nil and target.kind == "闪光星彩" and math.abs((target.x or 0) - 12.5) < 0.01)
+  check("恢复后状态显示已缓存目标", tostring(ctx10.last):find("发现=1", 1, true) ~= nil)
+
+  -- 服务端已把该对象刷回普通组：应自动核销并重写状态文件
+  local mod11 = new_mod()
+  local ctx11 = new_ctx({
+    world_id = 103,
+    records = { make_special_record(6500999, 0, 12.5, 34.5, -56.5) },
+    state_files = shared_files,
+  })
+  mod11.on_start(ctx11)
+  ticks_with(mod11, ctx11, 0.6)
+  local after = ctx11.session.known_by_world and ctx11.session.known_by_world[103]
+  check("服务端变回普通组后移除旧缓存", after == nil or after[6500999] == nil)
+  check("移除后同步重写本地状态文件", not (shared_files["known_targets.txt"] or ""):find("6500999", 1, true))
+end
 
 if failed > 0 then
   error(failed .. " 项失败")
