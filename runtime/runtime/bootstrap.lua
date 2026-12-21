@@ -1,12 +1,22 @@
 local host, game = __AZML_HOST, __AZML_GAME
 local invoke = host.invoke or pcall
-local active, order, latest, elapsed, faults, sessions = {}, {}, {}, 1, {}, {}
+local function invoke_mod(id, kind, fn, ...)
+    if host.invoke_mod then return host.invoke_mod(id, kind, fn, ...) end
+    return invoke(fn, ...)
+end
+local active, order, latest, elapsed, faults, sessions, timeouts = {}, {}, {}, 1, {}, {}, {}
+local tick_cursor, last_defer_log = 1, 0
 local base = { assert=assert, error=error, ipairs=ipairs, next=next, pairs=pairs,
     pcall=pcall, select=select, tonumber=tonumber, tostring=tostring, type=type,
     xpcall=xpcall, rawequal=rawequal, rawget=rawget, rawset=rawset,
     setmetatable=setmetatable, getmetatable=getmetatable,
     math=math, string=string, table=table, utf8=utf8, coroutine=coroutine, _VERSION=_VERSION }
 local function report(id, state, message) host.report(id,state,tostring(message or "")) end
+local function now_ms() return host.clock_ms and host.clock_ms() or 0 end
+local function budget_cfg()
+    if host.budget_config then return host.budget_config() end
+    return 60, 3, 10, 5
+end
 local function resolve(registry)
     local map, marks, sorted, failures = {}, {}, {}, {}
     for _, item in ipairs(registry) do map[item.id]=item end
@@ -62,6 +72,9 @@ local function start(item)
     end
     function ctx.write_state(name,text) host.write_state(item.id,name,tostring(text)) end
     function ctx.key_down(vk) return host.key_down(vk) end
+    if host.budget_left then ctx.budget_left = host.budget_left end
+    if host.budget_elapsed then ctx.budget_elapsed = host.budget_elapsed end
+    if host.budget_info then ctx.budget_info = host.budget_info end
     if item.id == "kogyoku.petbridge" and host.pet_take and host.pet_publish then
         ctx.pet_bridge = { take = host.pet_take, publish = host.pet_publish }
     end
@@ -91,10 +104,10 @@ local function start(item)
     env.azml=ctx;env.print=ctx.log
     local exports=module(item.entry);assert(type(exports)=="table","Lua 入口必须返回生命周期表")
     if exports.on_start then
-        local ok,err=invoke(function() assert(exports.on_start(ctx)~=false,"on_start 拒绝启动") end)
+        local ok,err=invoke_mod(item.id,"start",function() assert(exports.on_start(ctx)~=false,"on_start 拒绝启动") end)
         if not ok then
             if exports.on_stop then
-                local restored,restore_error=invoke(exports.on_stop,ctx)
+                local restored,restore_error=invoke_mod(item.id,"stop",exports.on_stop,ctx)
                 if not restored or restore_error==false then
                     active[item.id]={exports=exports,ctx=ctx,item=item,failed_start=true}
                     order[#order+1]=item.id
@@ -110,7 +123,8 @@ local function sync()
     local ok, registry=pcall(host.registry)
     if not ok then host.log("registry",registry);return end
     local sorted, failures, map=resolve(registry); latest=map
-    for id in pairs(faults) do if not map[id] or not map[id].enabled then faults[id]=nil end end
+    for id in pairs(faults) do if not map[id] or not map[id].enabled then faults[id]=nil; timeouts[id]=nil end end
+    for id in pairs(timeouts) do if not map[id] or not map[id].enabled then timeouts[id]=nil end end
     local wanted={}
     for _,item in ipairs(sorted) do
         local ready=not faults[item.id]
@@ -120,8 +134,8 @@ local function sync()
     for i=#order,1,-1 do
         local id=order[i];local running=active[id]
         if running and not wanted[id] then
-            local success,err=invoke(function() if running.exports.on_stop then assert(running.exports.on_stop(running.ctx)~=false,"on_stop 拒绝停止") end end)
-            if success then active[id]=nil;table.remove(order,i);report(id,faults[id] and "failed" or "disabled",faults[id] or "")
+            local success,err=invoke_mod(id,"stop",function() if running.exports.on_stop then assert(running.exports.on_stop(running.ctx)~=false,"on_stop 拒绝停止") end end)
+            if success then active[id]=nil;timeouts[id]=nil;table.remove(order,i);report(id,faults[id] and "failed" or "disabled",faults[id] or "")
             else
                 report(id,"stop_failed",err);host.log(id,err)
                 -- A dependent that could not stop still needs its providers.
@@ -144,8 +158,8 @@ local function sync()
         if not active[item.id] and not faults[item.id] then
             local ready=true;for _,dep in ipairs(item.depends) do if not active[dep] or active[dep].failed_start or faults[dep] then ready=false;report(item.id,"blocked","依赖启动失败："..dep) end end
             if ready then
-                report(item.id,"starting","");local success,value=invoke(start,item)
-                if success then active[item.id]=value;order[#order+1]=item.id
+                report(item.id,"starting","");local success,value=invoke_mod(item.id,"start",start,item)
+                if success then active[item.id]=value;timeouts[item.id]=nil;order[#order+1]=item.id
                     -- Preserve an explicit capability/status reported by the module.
                     if not value.exports.manages_status then report(item.id,"running","") end
                     host.log(item.id,"STARTED")
@@ -153,22 +167,83 @@ local function sync()
             end
         end
     end
+    if tick_cursor > #order then tick_cursor = 1 end
+end
+local function handle_tick_error(id, running, err, timeout_kind)
+    local _, max_consec, win_sec, win_limit = budget_cfg()
+    if timeout_kind == "wall" then
+        local t = timeouts[id] or { consecutive = 0, stamps = {}, last_wall_log = 0 }
+        timeouts[id] = t
+        local t_ms = now_ms()
+        if t.last_wall_log == 0 or t_ms - t.last_wall_log >= 5000 then
+            t.last_wall_log = t_ms
+            host.log(id, "WALL_STALL skipped tick: " .. tostring(err))
+        end
+        return
+    end
+    if timeout_kind == "cpu" then
+        local t = timeouts[id] or { consecutive = 0, stamps = {}, last_wall_log = 0 }
+        timeouts[id] = t
+        t.consecutive = t.consecutive + 1
+        local t_ms = now_ms()
+        local cutoff = t_ms - win_sec * 1000
+        local kept = {}
+        for _, stamp in ipairs(t.stamps) do
+            if stamp >= cutoff then kept[#kept + 1] = stamp end
+        end
+        kept[#kept + 1] = t_ms
+        t.stamps = kept
+        if t.consecutive < max_consec and #t.stamps < win_limit then
+            host.log(id, string.format("CPU_TIMEOUT skipped tick (consecutive=%d/%d, window=%d/%d): %s",
+                t.consecutive, max_consec, #t.stamps, win_limit, tostring(err)))
+            return
+        end
+        host.log(id, string.format("CPU_TIMEOUT_FAILED (consecutive=%d/%d, window=%d/%d): %s",
+            t.consecutive, max_consec, #t.stamps, win_limit, tostring(err)))
+    else
+        host.log(id, err)
+    end
+    report(id, "failed", err)
+    faults[id] = tostring(err)
+    -- Stop future callbacks; on_stop is still required to restore state.
+    running.exports.on_tick = nil
 end
 local function tick(dt)
     elapsed=elapsed+math.min(math.max(dt,0),1)
     if elapsed>=0.5 then elapsed=0;sync() end
-    for _,id in ipairs(order) do
-        local running=active[id]
+    local count = #order
+    if count == 0 then tick_cursor = 1; return end
+    if tick_cursor < 1 or tick_cursor > count then tick_cursor = 1 end
+    local frame_budget_ms = budget_cfg()
+    local ran_any = false
+    local idx = tick_cursor
+    for step = 1, count do
+        if ran_any and frame_budget_ms > 0 and host.frame_cpu_ms and host.frame_cpu_ms() >= frame_budget_ms then
+            tick_cursor = idx
+            local t_ms = now_ms()
+            if last_defer_log == 0 or t_ms - last_defer_log >= 10000 then
+                last_defer_log = t_ms
+                host.log("runtime", string.format("FRAME_BUDGET deferred %d mod(s) to next frame (used=%.1fms, frame_budget=%.0fms)",
+                    count - step + 1, host.frame_cpu_ms(), frame_budget_ms))
+            end
+            return
+        end
+        local id = order[idx]
+        local running = active[id]
         if running and not running.failed_start and running.exports.on_tick then
-            local ok,err=invoke(running.exports.on_tick,running.ctx,dt)
-            if not ok then
-                report(id,"failed",err);host.log(id,err)
-                faults[id]=tostring(err)
-                -- Stop future callbacks; on_stop is still required to restore state.
-                running.exports.on_tick=nil
+            ran_any = true
+            local ok, err, timeout_kind = invoke_mod(id, "tick", running.exports.on_tick, running.ctx, dt)
+            if ok then
+                local t = timeouts[id]
+                if t and t.consecutive > 0 then t.consecutive = 0 end
+            else
+                handle_tick_error(id, running, err, timeout_kind)
             end
         end
+        idx = idx + 1
+        if idx > count then idx = 1 end
     end
+    tick_cursor = 1
 end
 __AZML_TICK=tick
 sync()

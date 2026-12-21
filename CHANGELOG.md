@@ -9,6 +9,7 @@
 - **安全落地与跨世界传送**：传送前原地探测目标地面并等待区块碰撞体加载，再调用游戏原生 `ClientTransferStartFlow` 完成传送；与采集/星结模组共用传送运行锁，检测到其他模组正在传送时拒绝抢角色；追踪任务在另一张地图时，通过游戏原生任务跳转进入目标世界，稳定后再传送到任务落点
 - **点位列表**：点位持久化在模组状态目录 `points.json`，并通过动态清单在插件页按地图展示；重启游戏后自动恢复
 - **运行时接口**：`AzurLuaHost.dll` 新增原生伤害重放接口 `damage_apply` / `damage_status`，`bootstrap.lua` 向模组暴露 `ctx.damage_apply` / `ctx.damage_status`，供外部倍攻模组按需调用；继续保留 `pet_take` / `pet_publish` 同步桥接口
+- **运行时预算与容错**：`AzurLuaHost.dll` 改用线程 CPU 时间 + 高精度墙钟双判定（`on_tick` 100ms CPU / 300ms 墙钟兜底，`on_start`/`on_stop` 300ms CPU），新增 40ms 软预算限频告警、`ctx.budget_left()`/`ctx.budget_elapsed()`/`ctx.budget_info()` 主动分帧接口及 `loader.ini` 可选预算覆盖；`bootstrap.lua` 改为偶发 CPU 超时与外部卡顿仅跳过本帧（连续 3 次或 10 秒内 5 次 CPU 超时才标记失败），并按整帧 60ms 预算轮转延后尾部模组避免叠加掉帧
 - **落点修复**：地形射线显式传入 `QueryTriggerInteraction` 枚举，修复 xLua 下 `RaycastAll` 参数不匹配导致地面读取失败；射线补入水面层并优先取参考高度下方最近的碰撞面，避免飞行奇波/空中的目标被传到高空碰撞体；探针等待不再被固定 1.5 秒提前截断，改为等到流式加载完成或 `probe_deadline`
 
 ## 0.1.7 · 20261220
