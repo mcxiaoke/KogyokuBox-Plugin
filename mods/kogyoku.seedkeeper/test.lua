@@ -426,6 +426,57 @@ do
   check("默认保持高星优先", same_list(wh_ids(st), { 310005, 310001 }))
 end
 
+-- 11. 清空 target_crops 时保持空仓，不再回退默认 1,8,6,4
+do
+  local ctx, st = new_env({
+    target_crops = "",
+    fallback_crops = "",
+    warehouse = { { 310001, 4, 701 } },
+    bag = { [310005] = 2 },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 4.0)
+  check("清空目标作物后种子仓保持空仓", #st.warehouse == 0)
+  check("原有种子退回背包", (st.bag[310001] or 0) == 4)
+end
+
+-- 12. 60 FPS 下运行中修改配置应在 RULES_GAP（约 2 秒）内生效
+do
+  local ctx, st, settings = new_env({
+    target_crops = "1",
+    star_priority = "high",
+    warehouse = {},
+    bag = { [310001] = 2, [310005] = 3 },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 3.0)
+  check("初始按高星优先排列", same_list(wh_ids(st), { 310005, 310001 }))
+  settings.star_priority = "low"
+  -- 模拟 60 FPS 下推进 4 秒（远小于原 bug 的 60 秒）
+  for _ = 1, 240 do
+    mod.on_tick(ctx, 1 / 60)
+  end
+  check("60 FPS 下改配置在数秒内生效", same_list(wh_ids(st), { 310001, 310005 }))
+end
+
+-- 13. 新版双时钟宿主提供 budget_info 时，超时错误交由宿主处理，不在模组侧吞掉
+do
+  local ctx, st = new_env({
+    target_crops = "1",
+    warehouse = {},
+    bag = { [310001] = 2 },
+  })
+  ctx.budget_info = function() return 0, 100, 0, 300 end
+  mod.on_start(ctx)
+  st.inject_budget_once = true
+  local ok, err = pcall(mod.on_tick, ctx, 0.5)
+  check("新宿主下预算错误向宿主传播", not ok and tostring(err):find("100 ms", 1, true) ~= nil)
+  check("传播超时后下一帧可继续执行", (function()
+    ticks(ctx, 2.0)
+    return same_list(wh_ids(st), { 310001 })
+  end)())
+end
+
 if failed > 0 then
   error(failed .. " 项失败")
 end

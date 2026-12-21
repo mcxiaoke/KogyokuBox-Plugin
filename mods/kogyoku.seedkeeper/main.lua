@@ -377,7 +377,6 @@ end
 
 local function parse_rules(ctx)
   local targets = split_tokens(cfg_text(ctx, "target_crops", DEFAULT_TARGETS))
-  if #targets == 0 then targets = split_tokens(DEFAULT_TARGETS) end
   local fallback = split_tokens(cfg_text(ctx, "fallback_crops", ""))
   return {
     targets = targets,
@@ -444,8 +443,6 @@ local function parse_state(raw)
   local wparts = {}
   local bparts = {}
   local mparts = {}
-  local orders = {}
-  local order_set = {}
   for line in raw:gmatch("[^\n]+") do
     local tag = line:sub(1, 1)
     if tag == "F" then
@@ -594,11 +591,9 @@ end
 local function next_warehouse_action(st, plan)
   local desired_set = plan.desired_set
   local wh_seen = {}
-  local first_entry = {}
   for _, e in ipairs(st.warehouse) do
     if desired_set[e.id] and not wh_seen[e.id] then
       wh_seen[e.id] = true
-      first_entry[e.id] = e
     else
       -- 不在目标集合内、或同类型重复槽位：退回背包
       return {
@@ -887,11 +882,18 @@ function mod.on_tick(ctx, dt)
   now = now + step
   tick_acc = tick_acc + step
   if tick_acc < TICK_GAP then return end
+  local elapsed = tick_acc
   tick_acc = 0
 
-  -- 游戏主线程偶发卡顿或磁盘/系统抢占会把单帧墙钟时间推过 100ms 预算。
-  -- 这里把单帧超时收敛为“跳过这一帧”，保留 pending/状态，下一帧继续，而不是让整个模组永久失败。
-  local ok, err = xpcall(function() tick_body(ctx, step) end, function(e) return tostring(e) end)
+  -- 新版双时钟宿主（提供 budget_info）已在 bootstrap 层区分 wall/cpu 超时并容错，直接交由宿主处理，
+  -- 避免在模组侧吞掉错误导致宿主的 CPU 连续超时计数被清零。
+  if type(ctx.budget_info) == "function" then
+    tick_body(ctx, elapsed)
+    return
+  end
+
+  -- 兼容旧版单时钟宿主：把单帧 100ms 预算超时收敛为“跳过这一帧”，保留 pending/状态。
+  local ok, err = xpcall(function() tick_body(ctx, elapsed) end, function(e) return tostring(e) end)
   if not ok then
     local msg = tostring(err or "unknown error")
     if msg:find("100 ms execution budget", 1, true) then
@@ -899,7 +901,7 @@ function mod.on_tick(ctx, dt)
         last_budget_log_at = now
         ctx.log(string.format("回调超出 100ms 预算，已跳过本帧并继续运行（阶段：%s）", tostring(tick_stage)))
       end
-      ctx.report("active", "本帧超出回调预算，已自动跳过并继续运行")
+      report(ctx, "本帧超出回调预算，已自动跳过并继续运行")
     else
       error(msg, 0)
     end
