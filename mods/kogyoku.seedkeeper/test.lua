@@ -28,6 +28,7 @@ local function new_env(opts)
   local settings = {
     target_crops = opts.target_crops or "1,8,6,4",
     fallback_crops = opts.fallback_crops or "",
+    star_priority = opts.star_priority,
     auto_harvest = opts.auto_harvest,
     auto_claim = opts.auto_claim,
   }
@@ -390,6 +391,39 @@ do
   ticks(ctx, 4.0)
   check("下一帧恢复并正常维护种子仓", same_list(wh_ids(st), { 310001 }))
   check("预算错误日志已记录", type(st.last_log) == "string" and st.last_log:find("100ms", 1, true) ~= nil)
+end
+
+-- 9. 星级优先顺序可配置为低星优先；同星仍按作物列表顺序
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    star_priority = "low",
+    warehouse = {},
+    bag = {
+      [310005] = 3, -- 金麦 5★
+      [310001] = 2, -- 金麦 1★
+      [311909] = 1, -- 派派 1★
+      [310027] = 1, -- 红茄 2★
+      [310016] = 1, -- 新月薯 1★
+    },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 6.0)
+  -- 低星优先：1★ 金麦/派派/新月薯（按作物列表顺序）→ 2★ 红茄 → 5★ 金麦
+  check("低星优先按星级从低到高排序",
+    same_list(wh_ids(st), { 310001, 311909, 310016, 310027, 310005 }))
+end
+
+-- 10. 未配置 star_priority 时默认保持高星优先
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    warehouse = {},
+    bag = { [310001] = 2, [310005] = 3 },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 4.0)
+  check("默认保持高星优先", same_list(wh_ids(st), { 310005, 310001 }))
 end
 
 if failed > 0 then

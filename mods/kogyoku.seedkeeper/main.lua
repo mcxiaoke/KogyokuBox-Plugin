@@ -1,6 +1,6 @@
 -- kogyoku.seedkeeper / 种子仓托管
 -- 自动收获成熟作物、领取耕作小屋暂存奖励，并维护只含目标种子的 12 格种子仓库。
--- 排序规则：全局高星优先，同星按作物配置优先级；目标种子耗尽后才启用兜底作物。
+-- 排序规则：全局星级优先（可配置高星优先或低星优先），同星按作物配置优先级；目标种子耗尽后才启用兜底作物。
 
 local mod = { manages_status = true }
 
@@ -365,6 +365,16 @@ local function split_tokens(raw)
   return out
 end
 
+local function parse_star_priority(ctx)
+  local raw = tostring(cfg_text(ctx, "star_priority", "high"))
+  raw = raw:match("^%s*(.-)%s*$") or ""
+  raw = raw:lower()
+  if raw == "low" or raw == "asc" or raw == "ascending" or raw == "低星" or raw == "低星优先" then
+    return "low"
+  end
+  return "high"
+end
+
 local function parse_rules(ctx)
   local targets = split_tokens(cfg_text(ctx, "target_crops", DEFAULT_TARGETS))
   if #targets == 0 then targets = split_tokens(DEFAULT_TARGETS) end
@@ -372,6 +382,7 @@ local function parse_rules(ctx)
   return {
     targets = targets,
     fallback = fallback,
+    star_priority = parse_star_priority(ctx),
     auto_harvest = cfg_bool(ctx, "auto_harvest", true),
     auto_claim = cfg_bool(ctx, "auto_claim", true),
   }
@@ -526,8 +537,14 @@ local function collect_types(st)
   return types
 end
 
-local function priority_less(a, b)
-  if a.star ~= b.star then return a.star > b.star end
+local function priority_less(a, b, low_first)
+  local as, bs = tonumber(a.star) or 0, tonumber(b.star) or 0
+  if as ~= bs then
+    -- 未知星级（0）在两种模式下都放到最后，避免缺元数据时抢占最前。
+    if as <= 0 or bs <= 0 then return as > bs end
+    if low_first then return as < bs end
+    return as > bs
+  end
   if a.rank ~= b.rank then return a.rank < b.rank end
   return a.id < b.id
 end
@@ -558,7 +575,8 @@ local function build_plan(st, rules)
       }
     end
   end
-  table.sort(candidates, priority_less)
+  local low_first = rules.star_priority == "low"
+  table.sort(candidates, function(a, b) return priority_less(a, b, low_first) end)
   local desired_ids, desired_set = {}, {}
   for i, rec in ipairs(candidates) do
     if i > st.max_slots then break end
