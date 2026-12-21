@@ -588,54 +588,135 @@ end
 
 local function build_plan(st, rules)
   local types = collect_types(st)
-  local has_target = false
-  local has_fallback = false
+  local target_list, fallback_list = {}, {}
   for _, rec in pairs(types) do
-    if resolve_rank(rules.targets, rec) ~= nil then has_target = true end
-    if resolve_rank(rules.fallback, rec) ~= nil then has_fallback = true end
-  end
-  local mode, tokens
-  -- 暂存奖励里可能就有刚收获的目标种子，领取前不能切到兜底模式。
-  if has_target or st.rewards > 0 then
-    mode, tokens = "target", rules.targets
-  elseif has_fallback then
-    mode, tokens = "fallback", rules.fallback
-  else
-    mode, tokens = "idle", {}
-  end
-  local candidates = {}
-  for _, rec in pairs(types) do
-    local rank = resolve_rank(tokens, rec)
-    if rank ~= nil then
-      candidates[#candidates + 1] = {
-        id = rec.id, crop_id = rec.crop_id, star = rec.star, name = rec.name, rank = rank,
+    local trank = resolve_rank(rules.targets, rec)
+    if trank ~= nil then
+      target_list[#target_list + 1] = {
+        id = rec.id, crop_id = rec.crop_id, star = rec.star, name = rec.name, rank = trank,
       }
+    else
+      local frank = resolve_rank(rules.fallback, rec)
+      if frank ~= nil then
+        fallback_list[#fallback_list + 1] = {
+          id = rec.id, crop_id = rec.crop_id, star = rec.star, name = rec.name, rank = frank,
+          in_wh = rec.in_wh == true,
+        }
+      end
     end
   end
   local low_first = rules.star_priority == "low"
-  table.sort(candidates, function(a, b) return priority_less(a, b, low_first) end)
-  local desired_ids, desired_set = {}, {}
-  for i, rec in ipairs(candidates) do
-    if i > st.max_slots then break end
-    desired_ids[#desired_ids + 1] = rec.id
-    desired_set[rec.id] = true
+  table.sort(target_list, function(a, b) return priority_less(a, b, low_first) end)
+  table.sort(fallback_list, function(a, b) return priority_less(a, b, low_first) end)
+
+  local desired_ids, desired_set, active_ids, preserve_set = {}, {}, {}, {}
+  local mode
+
+  if #target_list > 0 then
+    mode = "target"
+    local min_target_star = nil
+    for i, rec in ipairs(target_list) do
+      if i > st.max_slots then break end
+      desired_ids[#desired_ids + 1] = rec.id
+      active_ids[#active_ids + 1] = rec.id
+      desired_set[rec.id] = true
+      local star = tonumber(rec.star) or 0
+      if min_target_star == nil or star < min_target_star then
+        min_target_star = star
+      end
+    end
+    -- 仓库里原本已有的兜底种子中，不会抢占目标播种顺序的直接保留在目标后面，
+    -- 避免零星回流 1 颗目标种子时反复清空再塞满整仓。
+    -- 高星优先（游戏按星级→槽位取种）：仅剔除星级严格高于最低目标星级的兜底；
+    -- 低星优先（游戏关闭优先高星，按槽位 1→12 取种）：只需不超最大槽位数，目标放最前即可。
+    local slots_left = st.max_slots - #desired_ids
+    if slots_left > 0 then
+      local kept = 0
+      for _, rec in ipairs(fallback_list) do
+        if kept >= slots_left then break end
+        if rec.in_wh then
+          local fstar = tonumber(rec.star) or 0
+          local can_keep
+          if low_first then
+            can_keep = true
+          else
+            can_keep = (min_target_star ~= nil and min_target_star > 0 and fstar > 0 and fstar <= min_target_star)
+          end
+          if can_keep then
+            desired_ids[#desired_ids + 1] = rec.id
+            desired_set[rec.id] = true
+            preserve_set[rec.id] = true
+            kept = kept + 1
+          end
+        end
+      end
+    end
+    return {
+      mode = mode,
+      desired_ids = desired_ids,
+      desired_set = desired_set,
+      active_ids = active_ids,
+      preserve_set = preserve_set,
+      sort_count = #active_ids,
+      has_target = true,
+    }
+  end
+
+  if st.rewards > 0 then
+    mode = "target"
+    if rules.auto_claim then
+      -- 即将先领取暂存奖励：暂不清空已在仓库里的兜底，待领完确认是否真的掉了目标种子再调仓。
+      for _, rec in ipairs(fallback_list) do
+        if #desired_ids >= st.max_slots then break end
+        if rec.in_wh then
+          desired_ids[#desired_ids + 1] = rec.id
+          desired_set[rec.id] = true
+          preserve_set[rec.id] = true
+        end
+      end
+    end
+    return {
+      mode = mode,
+      desired_ids = desired_ids,
+      desired_set = desired_set,
+      active_ids = active_ids,
+      preserve_set = preserve_set,
+      sort_count = 0,
+      has_target = false,
+    }
+  end
+
+  if #fallback_list > 0 then
+    mode = "fallback"
+    for i, rec in ipairs(fallback_list) do
+      if i > st.max_slots then break end
+      desired_ids[#desired_ids + 1] = rec.id
+      active_ids[#active_ids + 1] = rec.id
+      desired_set[rec.id] = true
+    end
+  else
+    mode = "idle"
   end
   return {
     mode = mode,
     desired_ids = desired_ids,
     desired_set = desired_set,
-    desired_list = candidates,
+    active_ids = active_ids,
+    preserve_set = preserve_set,
+    sort_count = #desired_ids,
+    has_target = false,
   }
 end
 
 local function next_warehouse_action(st, plan)
   local desired_set = plan.desired_set
+  local active_ids = plan.active_ids or plan.desired_ids
   local wh_by_id = {}
   for _, e in ipairs(st.warehouse) do
     if desired_set[e.id] and not wh_by_id[e.id] then
       wh_by_id[e.id] = e
     else
-      -- 不在目标集合内、或同类型重复槽位：退回背包
+      -- 不在目标/保留集合内、或同类型重复槽位：退回背包
       return {
         kind = "del", key = "del:" .. tostring(e.id) .. ":" .. tostring(e.guid),
         item_id = e.id, item_num = e.num, guid = e.guid,
@@ -643,8 +724,8 @@ local function next_warehouse_action(st, plan)
       }
     end
   end
-  -- 先把仓库里还没有的种子类型补成新槽位。
-  for _, id in ipairs(plan.desired_ids) do
+  -- 先把需要入仓的新种子类型补成新槽位（仅补主动列表，不给保留兜底额外搬运）。
+  for _, id in ipairs(active_ids) do
     if not wh_by_id[id] then
       local bag = st.bag_by_id[id]
       if bag and bag.num > 0 then
@@ -657,7 +738,7 @@ local function next_warehouse_action(st, plan)
     end
   end
   -- 再把背包里同类型的种子合并到已有槽位（带槽位 guid 的 HoawtAdd 由服务端叠加数量）。
-  for _, id in ipairs(plan.desired_ids) do
+  for _, id in ipairs(active_ids) do
     local slot = wh_by_id[id]
     local bag = st.bag_by_id[id]
     if slot and bag and bag.num > 0 then
@@ -676,9 +757,10 @@ local function next_warehouse_action(st, plan)
       end
     end
   end
-  -- 集合一致后检查顺序，按优先级冒泡交换。
-  if #st.warehouse == #plan.desired_ids then
-    for i = 1, #plan.desired_ids do
+  -- 集合一致后检查前 sort_count 个槽位顺序（目标混编时只把目标排到最前，不重排后方保留兜底）。
+  local sort_count = plan.sort_count or #plan.desired_ids
+  if sort_count > 0 and #st.warehouse >= sort_count then
+    for i = 1, sort_count do
       local want = plan.desired_ids[i]
       local cur = st.warehouse[i]
       if cur and cur.id ~= want then
@@ -829,14 +911,18 @@ end
 
 local function choose_action(ctx, st, plan)
   if now < retry_at then return nil end
-  -- 1. 种子仓库清理/补入/排序优先级最高，避免错误种子被种下。
+  -- 1. 尚无目标种子但有待领取暂存奖励时，先领暂存再决定是否动仓，避免空跑清仓再回填。
+  if not plan.has_target and rules.auto_claim and st.rewards > 0 and now - last_claim_at >= CLAIM_COOLDOWN then
+    return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
+  end
+  -- 2. 种子仓库清理/补入/排序优先级最高，避免错误种子被种下。
   local wh = next_warehouse_action(st, plan)
   if wh then return wh end
-  -- 2. 暂存奖励里有收获产物/种子时先领取，再根据背包重新判断模式。
+  -- 3. 暂存奖励里有收获产物/种子时及时领取。
   if rules.auto_claim and st.rewards > 0 and now - last_claim_at >= CLAIM_COOLDOWN then
     return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
   end
-  -- 3. 自动收获成熟作物。
+  -- 4. 自动收获成熟作物。
   if rules.auto_harvest and #st.mature > 0 then
     for _, guid in ipairs(st.mature) do
       local due = harvest_due[guid] or 0

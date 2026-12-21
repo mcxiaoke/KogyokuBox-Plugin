@@ -20,7 +20,12 @@ local META = {
   [310017] = { crop = 4, star = 2, name = "新月薯" },
   [310020] = { crop = 4, star = 5, name = "新月薯" },
   [310006] = { crop = 2, star = 1, name = "丰盈玉米" },
+  [310007] = { crop = 2, star = 2, name = "丰盈玉米" },
+  [310008] = { crop = 2, star = 3, name = "丰盈玉米" },
+  [310009] = { crop = 2, star = 4, name = "丰盈玉米" },
   [310031] = { crop = 9, star = 1, name = "水灵瓜" },
+  [310032] = { crop = 9, star = 2, name = "水灵瓜" },
+  [310033] = { crop = 9, star = 3, name = "水灵瓜" },
   [310046] = { crop = 10, star = 1, name = "金沙南瓜" },
 }
 
@@ -53,8 +58,13 @@ local function new_env(opts)
   }
   if opts.warehouse then
     for _, e in ipairs(opts.warehouse) do
-      state.warehouse[#state.warehouse + 1] = { id = e[1], num = e[2], guid = e[3] or state.next_guid }
-      state.next_guid = state.next_guid + 1
+      local g = e[3] or state.next_guid
+      state.warehouse[#state.warehouse + 1] = { id = e[1], num = e[2], guid = g }
+      if g >= state.next_guid then
+        state.next_guid = g + 1
+      else
+        state.next_guid = state.next_guid + 1
+      end
     end
   end
   if opts.bag then
@@ -309,7 +319,7 @@ do
   check("满仓仍保持 12 格", #ids == 12)
 end
 
--- 3. 目标种子耗尽后启用兜底；目标种子重新出现时兜底退回背包
+-- 3. 目标种子耗尽后启用兜底；目标种子重新出现时目标排第一位，不高于目标星级的已在仓兜底保留不动
 do
   local ctx, st = new_env({
     target_crops = "1,8,6,4",
@@ -321,13 +331,13 @@ do
   ticks(ctx, 3.0)
   check("无目标种子时启用兜底", same_list(wh_ids(st), { 310031 }))
   check("未配置的南瓜不会进入仓库", (st.bag[310046] or 0) == 3)
-  st.bag[310001] = 2 -- 收获/购买得到目标种子
+  st.bag[310001] = 2 -- 收获/购买得到 1★ 金麦（目标）
   ticks(ctx, 4.0)
-  check("目标种子重新出现后兜底退回背包", same_list(wh_ids(st), { 310001 }))
-  check("兜底种子回到背包", (st.bag[310031] or 0) == 8)
+  check("目标种子重新出现后排第一位且同星兜底保留在后", same_list(wh_ids(st), { 310001, 310031 }))
+  check("同星兜底未触发多余退仓", st.calls.del == 0)
 end
 
--- 4. 暂存奖励未领取前不启用兜底
+-- 4. 暂存奖励未领取前先领取再判断；领出高星目标后放第一位且不误退低星在仓兜底
 do
   local ctx, st = new_env({
     target_crops = "1,8,6,4",
@@ -339,8 +349,8 @@ do
   })
   mod.on_start(ctx)
   ticks(ctx, 6.0)
-  check("领取暂存后优先切回目标种子", same_list(wh_ids(st), { 310005 }))
-  check("暂存里的目标种子进入仓库而非兜底", (st.bag[310031] or 0) == 5)
+  check("领取暂存后目标排第一位，低星兜底留在后方不动", same_list(wh_ids(st), { 310005, 310031 }))
+  check("低星兜底零退仓且背包兜底不额外补仓", st.calls.del == 0 and (st.bag[310031] or 0) == 3)
 end
 
 -- 5. 自动收获成熟作物并领取暂存
@@ -549,6 +559,90 @@ do
   check("runtime.json 包含 bag_items 明细", rt:find('"bag_items":[[310031,25,9,1]]', 1, true) ~= nil)
   check("runtime.json 包含排序后的在种田地 crops", rt:find('"crops":[[20161,1766300600,2],[20331,1766301200,2]]', 1, true) ~= nil)
   check("runtime.json 包含生效托管规则", rt:find('"star_priority":"low"', 1, true) ~= nil and rt:find('"target_crops":["1","8"]', 1, true) ~= nil and rt:find('"fallback_crops":["9"]', 1, true) ~= nil)
+end
+
+-- 17. 高星优先下，回流 2★ 目标种子时只退高于 2★ 的兜底，2★/1★ 兜底原地保留，目标放第 1 位
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    fallback_crops = "2,9",
+    star_priority = "high",
+    warehouse = {
+      { 310009, 2, 1001 }, -- 4★ 玉米（高于 2★，需退）
+      { 310008, 5, 1002 }, -- 3★ 玉米（高于 2★，需退）
+      { 310007, 9, 1003 }, -- 2★ 玉米（<=2★，保留）
+      { 310006, 20, 1004 }, -- 1★ 玉米（<=2★，保留）
+    },
+    bag = {
+      [310017] = 1, -- 2★ 新月薯（回流目标）
+      [310006] = 50, -- 背包里的 1★ 玉米不应在目标模式额外补仓
+      [310031] = 10, -- 背包里原本不在仓的 1★ 水灵瓜不应在目标模式主动塞入
+    },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 6.0)
+  local ids = wh_ids(st)
+  check("回流 2★ 目标排在第 1 位", ids[1] == 310017)
+  check("仅退回 4★/3★ 兜底，保留 2★/1★ 兜底且不主动塞入背包兜底", #ids == 3 and st.calls.del == 2)
+  check("被退回的 4★/3★ 兜底回到背包", (st.bag[310009] or 0) == 2 and (st.bag[310008] or 0) == 5)
+  check("背包里原有兜底未在目标模式额外搬运", (st.bag[310006] or 0) == 50 and (st.bag[310031] or 0) == 10)
+end
+
+-- 18. 高星优先下，回流 5★ 目标种子时 1★~4★ 兜底零退仓，直接放第 1 位（仅 1 次 add + 1 次 exchange）
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    fallback_crops = "2",
+    star_priority = "high",
+    warehouse = {
+      { 310009, 2, 1101 },
+      { 310008, 5, 1102 },
+      { 310006, 20, 1103 },
+    },
+    bag = { [310005] = 1 }, -- 5★ 金麦
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 4.0)
+  local ids = wh_ids(st)
+  check("回流 5★ 目标零退仓且放第 1 位", ids[1] == 310005 and #ids == 4 and st.calls.del == 0)
+  check("仅需 1 次入仓 + 1 次交换，不重排后方兜底", st.calls.add == 1 and st.calls.exchange == 1)
+end
+
+-- 19. 兜底模式下收获产生不含目标种子的暂存奖励时，先领暂存且零清仓
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    fallback_crops = "2",
+    warehouse = {
+      { 310009, 2, 1201 },
+      { 310006, 20, 1202 },
+    },
+    rewards = 1,
+    -- claim_target 为 nil，模拟暂存里只有普通作物没有目标种子
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 4.0)
+  check("自动领取了暂存奖励", st.calls.claim == 1 and st.rewards == 0)
+  check("无目标种子时兜底仓零清仓零补仓零交换", st.calls.del == 0 and st.calls.add == 0 and st.calls.exchange == 0)
+  check("兜底仓库保持原样", same_list(wh_ids(st), { 310009, 310006 }))
+end
+
+-- 20. 低星优先模式下，回流 1★ 目标种子不退高星兜底，直接放第 1 位
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    fallback_crops = "2",
+    star_priority = "low",
+    warehouse = {
+      { 310006, 20, 1301 },
+      { 310009, 2, 1302 },
+    },
+    bag = { [310016] = 1 }, -- 1★ 新月薯
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 4.0)
+  local ids = wh_ids(st)
+  check("低星优先回流目标零退仓且放第 1 位", ids[1] == 310016 and #ids == 3 and st.calls.del == 0)
 end
 
 if failed > 0 then
