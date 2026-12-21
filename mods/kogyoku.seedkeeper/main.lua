@@ -1,6 +1,6 @@
 -- kogyoku.seedkeeper / 种子仓托管
 -- 自动收获成熟作物、领取耕作小屋暂存奖励，并维护只含目标种子的 12 格种子仓库。
--- 排序规则：全局星级优先（可配置高星优先或低星优先，无星级按 1★ 同档），同星按作物配置优先级；目标种子耗尽后才启用兜底作物。
+-- 排序规则：全局星级优先（可配置高星优先或低星优先，无星级云棉按 1★ 同档，月麻固定垫底），同星按作物配置优先级；目标种子耗尽后才启用兜底作物。
 
 local mod = { manages_status = true }
 
@@ -574,7 +574,10 @@ local function collect_types(st)
   return types
 end
 
--- 无星级作物（cropStar=0，如云棉、月麻）与 1★ 同档参与排序：
+-- 月麻（cropID=11，无星级且最低需求）始终固定排在最后，不受星级模式与列表顺序影响。
+local BOTTOM_CROP_ID = 11
+
+-- 其他无星级作物（cropStar=0，如云棉）与 1★ 同档参与排序：
 -- 高星优先时排在 2★ 及以上之后，低星优先时与 1★ 同属最低档；同档再按作物配置列表顺序，
 -- 因此把云棉放在列表里 1★ 作物前面即可让它先于 1★ 水灵瓜、红萝、南瓜等播种。
 local function star_tier(star)
@@ -584,6 +587,9 @@ local function star_tier(star)
 end
 
 local function priority_less(a, b, low_first)
+  local a_bottom = tonumber(a.crop_id) == BOTTOM_CROP_ID
+  local b_bottom = tonumber(b.crop_id) == BOTTOM_CROP_ID
+  if a_bottom ~= b_bottom then return b_bottom end
   local as, bs = star_tier(a.star), star_tier(b.star)
   if as ~= bs then
     if low_first then return as < bs end
