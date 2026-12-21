@@ -1,0 +1,372 @@
+-- 离线行为测试：用假 LuaManager 跑种子仓托管状态机，不依赖游戏。
+local path = arg and arg[0] and arg[0]:gsub("test%.lua$", "main.lua") or "main.lua"
+local mod = assert(loadfile(path))()
+
+local META = {
+  [310001] = { crop = 1, star = 1, name = "金麦" },
+  [310002] = { crop = 1, star = 2, name = "金麦" },
+  [310003] = { crop = 1, star = 3, name = "金麦" },
+  [310004] = { crop = 1, star = 4, name = "金麦" },
+  [310005] = { crop = 1, star = 5, name = "金麦" },
+  [311909] = { crop = 8, star = 1, name = "派派" },
+  [311910] = { crop = 8, star = 2, name = "派派" },
+  [311911] = { crop = 8, star = 3, name = "派派" },
+  [311912] = { crop = 8, star = 4, name = "派派" },
+  [311913] = { crop = 8, star = 5, name = "派派" },
+  [310026] = { crop = 6, star = 1, name = "红茄" },
+  [310027] = { crop = 6, star = 2, name = "红茄" },
+  [310030] = { crop = 6, star = 5, name = "红茄" },
+  [310016] = { crop = 4, star = 1, name = "新月薯" },
+  [310020] = { crop = 4, star = 5, name = "新月薯" },
+  [310006] = { crop = 2, star = 1, name = "丰盈玉米" },
+  [310031] = { crop = 9, star = 1, name = "水灵瓜" },
+  [310046] = { crop = 10, star = 1, name = "金沙南瓜" },
+}
+
+local function new_env(opts)
+  opts = opts or {}
+  local settings = {
+    target_crops = opts.target_crops or "1,8,6,4",
+    fallback_crops = opts.fallback_crops or "",
+    auto_harvest = opts.auto_harvest,
+    auto_claim = opts.auto_claim,
+  }
+  local state = {
+    helper_loaded = false,
+    field_guid = 6672,
+    max_slots = opts.max_slots or 12,
+    warehouse = {},
+    bag = {},
+    rewards = 0,
+    mature = {},
+    next_guid = 500,
+    calls = { harvest = 0, claim = 0, add = 0, del = 0, exchange = 0 },
+    files = {},
+    fail_add = false,
+    fail_harvest = false,
+    harvest_guid = opts.harvest_guid or 9001,
+    daily_claim_target = opts.claim_target,
+  }
+  if opts.warehouse then
+    for _, e in ipairs(opts.warehouse) do
+      state.warehouse[#state.warehouse + 1] = { id = e[1], num = e[2], guid = e[3] or state.next_guid }
+      state.next_guid = state.next_guid + 1
+    end
+  end
+  if opts.bag then
+    for id, num in pairs(opts.bag) do
+      state.bag[id] = num
+    end
+  end
+  if opts.rewards then state.rewards = opts.rewards end
+  if opts.mature then
+    for _, guid in ipairs(opts.mature) do state.mature[guid] = true end
+  end
+  if opts.mature and #opts.mature > 0 then
+    state.harvest_guid = opts.mature[1]
+  end
+
+  local function serialize()
+    local out = {}
+    out[#out + 1] = string.format("F|%d|%d", state.field_guid, state.max_slots)
+    for _, e in ipairs(state.warehouse) do
+      local m = META[e.id] or { crop = 0, star = 0, name = "未知" }
+      out[#out + 1] = string.format("W|%d|%d|%d|%d|%d|%s", e.id, e.num, e.guid, m.crop, m.star, m.name)
+    end
+    out[#out + 1] = "R|" .. tostring(state.rewards)
+    local mature_ids = {}
+    for guid, on in pairs(state.mature) do if on then mature_ids[#mature_ids + 1] = guid end end
+    table.sort(mature_ids)
+    for _, guid in ipairs(mature_ids) do out[#out + 1] = "H|" .. tostring(guid) end
+    local bag_ids = {}
+    for id, num in pairs(state.bag) do if num > 0 then bag_ids[#bag_ids + 1] = id end end
+    table.sort(bag_ids)
+    for _, id in ipairs(bag_ids) do
+      local m = META[id] or { crop = 0, star = 0, name = "未知" }
+      out[#out + 1] = string.format("B|%d|%d|%d|%d|%s", id, state.bag[id], m.crop, m.star, m.name)
+    end
+    return table.concat(out, "\n")
+  end
+
+  local function wh_find(guid)
+    for i, e in ipairs(state.warehouse) do
+      if e.guid == guid then return i, e end
+    end
+    return nil
+  end
+
+  local mgr = { tag = "LuaManager" }
+  local g = {
+    find = function(ns, name)
+      if name == "LuaManager" then return mgr end
+    end,
+    invoke = function(obj, method, sig, arg1)
+      if method == "IsLuaStarted" then return true end
+      if method == "GetValue" then return obj[1] end
+      if method == "DoString" then
+        local code = tostring(arg1 or "")
+        if code:find('package.loaded["__kogyoku_seedkeeper"] = M', 1, true) then
+          state.helper_loaded = true
+          return { "ok" }
+        end
+        if code:find('package.loaded["__kogyoku_seedkeeper"] and "1"', 1, true) then
+          return { state.helper_loaded and "1" or "0" }
+        end
+        if code:find("M.state()", 1, true) then
+          return { serialize() }
+        end
+        local hguid = code:match("M%.harvest%((%d+)%)")
+        if hguid then
+          state.calls.harvest = state.calls.harvest + 1
+          if state.fail_harvest then return { "0|mock-harvest-fail" } end
+          state.mature[tonumber(hguid)] = nil
+          state.rewards = state.rewards + 1
+          return { "1" }
+        end
+        if code:find("M.claim()", 1, true) then
+          state.calls.claim = state.calls.claim + 1
+          if state.rewards > 0 then
+            state.rewards = 0
+            if state.daily_claim_target then
+              local id = state.daily_claim_target
+              state.bag[id] = (state.bag[id] or 0) + 5
+            end
+            return { "1" }
+          end
+          return { "0|no-rewards" }
+        end
+        local op, item, num, guid = code:match("M%.operate%((%d+),(%d+),(%d+),(%d+)%)")
+        if op then
+          op, item, num, guid = tonumber(op), tonumber(item), tonumber(num), tonumber(guid)
+          if op == 1 then
+            state.calls.add = state.calls.add + 1
+            if state.fail_add then return { "0|mock-add-fail" } end
+            if (state.bag[item] or 0) < num then return { "0|bag-short" } end
+            state.bag[item] = state.bag[item] - num
+            if state.bag[item] <= 0 then state.bag[item] = nil end
+            state.warehouse[#state.warehouse + 1] = { id = item, num = num, guid = state.next_guid }
+            state.next_guid = state.next_guid + 1
+            return { "1" }
+          else
+            state.calls.del = state.calls.del + 1
+            local idx, e = wh_find(guid)
+            if not e then return { "0|slot-missing" } end
+            table.remove(state.warehouse, idx)
+            state.bag[e.id] = (state.bag[e.id] or 0) + e.num
+            return { "1" }
+          end
+        end
+        local g1, g2 = code:match("M%.exchange%((%d+),(%d+)%)")
+        if g1 then
+          state.calls.exchange = state.calls.exchange + 1
+          local i1, e1 = wh_find(tonumber(g1))
+          local i2, e2 = wh_find(tonumber(g2))
+          if not e1 or not e2 then return { "0|slot-missing" } end
+          state.warehouse[i1], state.warehouse[i2] = state.warehouse[i2], state.warehouse[i1]
+          return { "1" }
+        end
+        return { "" }
+      end
+    end,
+  }
+  local ctx
+  ctx = {
+    game = g,
+    world_ready = function() return opts.ready ~= false end,
+    setting = function(key, default)
+      if settings[key] == nil then return default end
+      return settings[key]
+    end,
+    log = function(msg) state.last_log = msg end,
+    report = function(st, msg) state.last_status = msg end,
+    write_state = function(name, text) state.files[name] = text end,
+  }
+  return ctx, state, settings, serialize
+end
+
+local function ticks(ctx, seconds)
+  local left = seconds
+  while left > 0 do
+    mod.on_tick(ctx, 0.1)
+    left = left - 0.1
+  end
+end
+
+local failed = 0
+local function check(name, ok)
+  if ok then
+    print("ok   " .. name)
+  else
+    failed = failed + 1
+    print("FAIL " .. name)
+  end
+end
+
+local function wh_ids(state)
+  local out = {}
+  for _, e in ipairs(state.warehouse) do out[#out + 1] = e.id end
+  return out
+end
+
+local function same_list(a, b)
+  if #a ~= #b then return false end
+  for i = 1, #a do if a[i] ~= b[i] then return false end end
+  return true
+end
+
+-- 0. 内嵌游戏 Lua helper 语法正确
+do
+  local f = assert(io.open(path, "r"))
+  local src = f:read("*a")
+  f:close()
+  local helper = src:match("local GAME_HELPER_SRC = %[%[(.-)%]%]")
+  check("helper 源码可提取", type(helper) == "string" and #helper > 100)
+  local chunk, err = load(helper, "seedkeeper-helper")
+  check("helper 源码语法正确: " .. tostring(err or ""), chunk ~= nil)
+  if chunk then
+    package.loaded["__kogyoku_seedkeeper"] = nil
+    local ok = pcall(chunk)
+    check("helper 可加载并注册模块", ok and package.loaded["__kogyoku_seedkeeper"] ~= nil)
+    package.loaded["__kogyoku_seedkeeper"] = nil
+  end
+end
+
+-- 1. 清理非目标种子，按全局星级 → 作物优先级补入并排列槽位
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    warehouse = {
+      { 310027, 2, 101 }, -- 红茄 2★
+      { 310006, 5, 102 }, -- 玉米（非目标）
+      { 310016, 1, 103 }, -- 新月薯 1★
+    },
+    bag = {
+      [310001] = 10, -- 金麦 1★
+      [310005] = 3,  -- 金麦 5★
+      [311909] = 7,  -- 派派 1★
+      [310046] = 4,  -- 金沙南瓜（非目标）
+    },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 8.0)
+  -- 期望顺序：5★金麦 → 2★红茄 → 1★金麦 → 1★派派 → 1★新月薯
+  check("只保留目标种子并按优先级排序",
+    same_list(wh_ids(st), { 310005, 310027, 310001, 311909, 310016 }))
+  check("非目标玉米退回背包", (st.bag[310006] or 0) == 5)
+  check("非目标南瓜从未入仓", st.bag[310046] == 4)
+  check("金麦5★ 入仓数量取自背包", st.warehouse[1] and st.warehouse[1].num == 3)
+end
+
+-- 2. 仓库满时更高优先级种子插队：退回最低优先级目标种子再入仓
+do
+  local wh = {}
+  local guid = 200
+  local function add(id, num)
+    wh[#wh + 1] = { id, num, guid }
+    guid = guid + 1
+  end
+  -- 12 种目标种子：金麦 1-5★、派派 1-5★、红茄 1-2★
+  for _, id in ipairs({ 310001, 310002, 310003, 310004, 310005 }) do add(id, 5) end
+  for _, id in ipairs({ 311909, 311910, 311911, 311912, 311913 }) do add(id, 5) end
+  add(310026, 5)
+  add(310027, 5)
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    warehouse = wh,
+    bag = { [310030] = 4, [310020] = 2 }, -- 红茄 5★、新月薯 5★
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 12.0)
+  local ids = wh_ids(st)
+  -- 最高优先级应为 5★ 的 金麦/派派/红茄/新月薯，原 1★ 红茄与 1★ 派派被挤回背包
+  check("满仓时高星种子成功插队", ids[1] == 310005 and ids[2] == 311913 and ids[3] == 310030 and ids[4] == 310020)
+  check("被挤出的低优先级种子回到背包", (st.bag[310026] or 0) == 5 and (st.bag[311909] or 0) == 5)
+  check("满仓仍保持 12 格", #ids == 12)
+end
+
+-- 3. 目标种子耗尽后启用兜底；目标种子重新出现时兜底退回背包
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    fallback_crops = "9", -- 水灵瓜
+    warehouse = {},
+    bag = { [310031] = 8, [310046] = 3 },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 3.0)
+  check("无目标种子时启用兜底", same_list(wh_ids(st), { 310031 }))
+  check("未配置的南瓜不会进入仓库", (st.bag[310046] or 0) == 3)
+  st.bag[310001] = 2 -- 收获/购买得到目标种子
+  ticks(ctx, 4.0)
+  check("目标种子重新出现后兜底退回背包", same_list(wh_ids(st), { 310001 }))
+  check("兜底种子回到背包", (st.bag[310031] or 0) == 8)
+end
+
+-- 4. 暂存奖励未领取前不启用兜底
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    fallback_crops = "9",
+    warehouse = { { 310031, 2, 501 } },
+    bag = { [310031] = 3 },
+    rewards = 2,
+    claim_target = 310005, -- 模拟暂存里有 5★ 金麦
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 6.0)
+  check("领取暂存后优先切回目标种子", same_list(wh_ids(st), { 310005 }))
+  check("暂存里的目标种子进入仓库而非兜底", (st.bag[310031] or 0) == 5)
+end
+
+-- 5. 自动收获成熟作物并领取暂存
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    warehouse = {},
+    bag = {},
+    mature = { 9001, 9002 },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 2.0)
+  check("自动收获成熟作物", st.calls.harvest >= 1)
+  check("收获后自动领取暂存", st.calls.claim >= 1)
+  check("成熟列表已处理", next(st.mature) == nil)
+end
+
+-- 6. 关闭自动收获 / 自动领取时不应发对应请求
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    fallback_crops = "9",
+    warehouse = { { 310031, 1, 600 } },
+    bag = { [310031] = 1 },
+    rewards = 1,
+    mature = { 9100 },
+    auto_harvest = false,
+    auto_claim = false,
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 4.0)
+  check("关闭自动收获不发收获请求", st.calls.harvest == 0)
+  check("关闭自动领取不发领取请求", st.calls.claim == 0)
+  check("有暂存奖励时不启用兜底", #st.warehouse == 0)
+end
+
+-- 7. 目标作物配置支持名称和顺序切换
+do
+  local ctx, st = new_env({
+    target_crops = "新月薯，红茄",
+    warehouse = {},
+    bag = { [310016] = 1, [310026] = 1, [310001] = 1 },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 4.0)
+  -- 同为 1★，新月薯在配置中排在红茄前；金麦不是目标留在背包
+  check("名称配置与自定义优先级生效", same_list(wh_ids(st), { 310016, 310026 }))
+  check("非目标金麦留在背包", (st.bag[310001] or 0) == 1)
+end
+
+if failed > 0 then
+  error(failed .. " 项失败")
+end
+print("全部通过")

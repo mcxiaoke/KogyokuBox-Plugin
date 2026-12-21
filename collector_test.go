@@ -57,6 +57,11 @@ func TestTeleportLuaSuite(t *testing.T) {
 	runLuaIn(t, "kogyoku.teleport", "test.lua")
 }
 
+// TestSeedKeeperLuaSuite 用假 LuaManager 跑种子仓托管：目标种子优先级、满仓插队、兜底切换、自动收获与领取。
+func TestSeedKeeperLuaSuite(t *testing.T) {
+	runLuaIn(t, "kogyoku.seedkeeper", "test.lua")
+}
+
 // TestCollectorSnapshotContract 校验 Lua 采集器的输出能直接喂给小玉的
 // nativePetExport：集合字段必须是数组，空集合写 {} 会让 json.Unmarshal 失败。
 func TestCollectorSnapshotContract(t *testing.T) {

@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "title": "种子仓托管",
+  "description": "自动收获成熟作物、领取耕作小屋暂存奖励，并维护只含目标种子的 12 格种子仓库。排序规则：全局高星优先，同星按作物优先级；目标种子在仓库和背包都耗尽后才启用兜底种子。",
+  "fields": [
+    {
+      "key": "target_crops",
+      "type": "text",
+      "group": "种子仓规则",
+      "label": "目标作物（按优先级高到低）",
+      "description": "逗号分隔，优先级从左到右由高到低；支持作物 ID 或名称。默认 1,8,6,4 = 金麦、派派、红茄、新月薯",
+      "default": "1,8,6,4"
+    },
+    {
+      "key": "fallback_crops",
+      "type": "text",
+      "group": "种子仓规则",
+      "label": "兜底作物（按优先级高到低）",
+      "description": "仅当种子仓库和背包都没有目标种子时启用；逗号分隔，可填作物 ID 或名称，建议最多 2 种。留空则耗尽目标种子后空仓等待",
+      "default": ""
+    },
+    {
+      "key": "auto_harvest",
+      "type": "checkbox",
+      "group": "收获与领取",
+      "label": "自动收获成熟作物",
+      "description": "检测到耕作小屋田块成熟时自动调用原生收获请求",
+      "default": true
+    },
+    {
+      "key": "auto_claim",
+      "type": "checkbox",
+      "group": "收获与领取",
+      "label": "自动领取耕作小屋暂存奖励",
+      "description": "自动领取小屋 auto.rewards 暂存的作物与种子，使新种子回到背包后再补入种子仓库",
+      "default": true
+    }
+  ]
+}

@@ -1,0 +1,771 @@
+-- kogyoku.seedkeeper / 种子仓托管
+-- 自动收获成熟作物、领取耕作小屋暂存奖励，并维护只含目标种子的 12 格种子仓库。
+-- 排序规则：全局高星优先，同星按作物配置优先级；目标种子耗尽后才启用兜底作物。
+
+local mod = { manages_status = true }
+
+local TICK_GAP = 0.25
+local OP_GAP = 0.30
+local OP_TIMEOUT = 2.5
+local FAIL_RETRY = 2.5
+local HARVEST_COOLDOWN = 2.0
+local CLAIM_COOLDOWN = 1.5
+local DEFAULT_MAX_SLOTS = 12
+local DEFAULT_TARGETS = "1,8,6,4"
+
+local GAME_HELPER_SRC = [[
+local M = {}
+local seed_tpl_cache = nil
+
+local function seed_lua_tpl()
+  if seed_tpl_cache == nil then
+    local ok, tpl = pcall(function() return L_GameTpl:getHomeSeedsTpl() end)
+    if ok and type(tpl) == "table" then seed_tpl_cache = tpl else seed_tpl_cache = false end
+  end
+  return seed_tpl_cache or nil
+end
+
+local function cfg_for_item(itemId)
+  itemId = tonumber(itemId) or 0
+  if itemId <= 0 then return nil end
+  local ok, row = pcall(function()
+    return CS.Azur.Gameplay.Table.TDHomeSeedsTable.GetConfigByItemId(itemId)
+  end)
+  if not ok or row == nil then return nil end
+  local row_id, cid, star, name = 0, 0, 0, ""
+  pcall(function() row_id = tonumber(row.id) or 0 end)
+  pcall(function() star = tonumber(row.cropStar) or 0 end)
+  pcall(function()
+    local n = row.cropName
+    if type(n) == "userdata" or type(n) == "table" then
+      name = tostring(n.value or "")
+    elseif n ~= nil then
+      name = tostring(n)
+    end
+  end)
+  -- xLua 的 TDHomeSeeds 包装没有直接暴露 cropID，改走 Lua 侧种子表按行 id 读取。
+  local tpl = seed_lua_tpl()
+  if tpl ~= nil and row_id > 0 then
+    local okR, r2 = pcall(function() return tpl.getTplById(tpl, row_id) end)
+    if okR and type(r2) == "table" then
+      pcall(function() cid = tonumber(r2.cropID) or 0 end)
+      pcall(function() local s = tonumber(r2.cropStar); if s and s > 0 then star = s end end)
+      local okN, cn = pcall(function() return tpl:getCropName(r2) end)
+      if okN and type(cn) == "string" and cn ~= "" then name = cn end
+    end
+  end
+  if cid <= 0 then
+    pcall(function() cid = tonumber(row:get_cropID()) or 0 end)
+  end
+  return cid, star, name
+end
+
+local function field_house()
+  if type(L_HomeStore) ~= "table" then return nil, nil end
+  local ok, cs = pcall(function() return L_HomeStore:getCsHomeStore() end)
+  if not ok or cs == nil then return nil, nil end
+  local okD, dict = pcall(function() return cs:GetBuildDatas() end)
+  if not okD or dict == nil then return nil, nil end
+  local e = dict:GetEnumerator()
+  local found = nil
+  while e:MoveNext() do
+    local b = e.Current.Value
+    local okF, isField = pcall(function() return b:IsFieldHouseBuild() end)
+    if okF and isField then found = b; break end
+  end
+  pcall(function() e:Dispose() end)
+  return found, dict
+end
+
+function M.state()
+  local out = {}
+  local function add(s) out[#out + 1] = s end
+  if type(L_HomeStore) ~= "table" or C_BagMgr == nil then
+    return "ERR|no-store"
+  end
+  local fh, dict = field_house()
+  if fh == nil then return "ERR|no-field-house" end
+
+  local max_slots = 12
+  pcall(function()
+    local v = tonumber(CS.Lens.Gameplay.UI.PageHomeCropBox.MaxBoxItemCount)
+    if v and v > 0 then max_slots = v end
+  end)
+  add(string.format("F|%d|%d", tonumber(fh.guid) or 0, max_slots))
+
+  local auto = fh.auto
+  local reward_count = 0
+  if auto ~= nil then
+    pcall(function() reward_count = tonumber(auto.rewards.Count) or 0 end)
+    local seeds = auto.seeds
+    if seeds ~= nil then
+      local n = 0
+      pcall(function() n = tonumber(seeds.Count) or 0 end)
+      for i = 0, n - 1 do
+        local ok, s = pcall(function() return seeds[i] end)
+        if ok and s ~= nil then
+          local id = tonumber(s.itemId) or 0
+          local num = tonumber(s.itemNum) or 0
+          local guid = tonumber(s.guid) or 0
+          local cid, star, name = cfg_for_item(id)
+          if id > 0 then
+            add(string.format("W|%d|%d|%d|%d|%d|%s", id, num, guid, cid or 0, star or 0, name or ""))
+          end
+        end
+      end
+    end
+  end
+  add("R|" .. tostring(reward_count))
+
+  -- 只需要成熟作物（state == 4），减少状态文本体积。
+  if dict ~= nil then
+    local e = dict:GetEnumerator()
+    while e:MoveNext() do
+      local b = e.Current.Value
+      local crop = b.crop
+      if crop ~= nil then
+        local st = tostring(crop.state)
+        local stn = tonumber(st:match("(%d+)%s*$")) or 0
+        if stn == 4 then
+          add(string.format("H|%d", tonumber(b.guid) or 0))
+        end
+      end
+    end
+    pcall(function() e:Dispose() end)
+  end
+
+  -- 背包种子（含全部星级，按 GetConfigByItemId 识别）。
+  local okD, bd = pcall(function() return C_BagMgr:getAllItem() end)
+  if okD and bd ~= nil then
+    local e = bd:GetEnumerator()
+    while e:MoveNext() do
+      local id = tonumber(e.Current.Key) or 0
+      if id > 0 then
+        local cid, star, name = cfg_for_item(id)
+        if cid and cid > 0 then
+          local num = 0
+          pcall(function() num = tonumber(C_BagMgr:getItemNumByItemId(id)) or 0 end)
+          if num > 0 then
+            add(string.format("B|%d|%d|%d|%d|%s", id, num, cid, star or 0, name or ""))
+          end
+        end
+      end
+    end
+    pcall(function() e:Dispose() end)
+  end
+
+  return table.concat(out, "\n")
+end
+
+local function make_callback()
+  local ok, cb = pcall(function()
+    return CS.Azur.Gameplay.Core.Net.OnNetMsgCallback(function(_code, _msg) end)
+  end)
+  if ok and cb ~= nil then return cb end
+  return nil
+end
+
+function M.harvest(guid)
+  local fh, dict = field_house()
+  if fh == nil or dict == nil then return "0|no-field-house" end
+  local target = nil
+  local e = dict:GetEnumerator()
+  while e:MoveNext() do
+    local b = e.Current.Value
+    if tonumber(b.guid) == tonumber(guid) then target = b; break end
+  end
+  pcall(function() e:Dispose() end)
+  if target == nil or target.crop == nil then return "0|no-crop" end
+  local ok, err = pcall(function()
+    target.crop:Req_Harvest(make_callback(), false)
+  end)
+  if not ok then return "0|" .. tostring(err) end
+  return "1"
+end
+
+function M.claim()
+  local fh = field_house()
+  if fh == nil then return "0|no-field-house" end
+  local auto = fh.auto
+  if auto == nil then return "0|no-auto-data" end
+  local n = 0
+  pcall(function() n = tonumber(auto.rewards.Count) or 0 end)
+  if n <= 0 then return "0|no-rewards" end
+  local ok, err = pcall(function()
+    auto:Req_GetReward(CS.System.Action(function() end))
+  end)
+  if not ok then return "0|" .. tostring(err) end
+  return "1"
+end
+
+function M.operate(op, itemId, itemNum, guid)
+  local fh = field_house()
+  if fh == nil then return "0|no-field-house" end
+  local auto = fh.auto
+  if auto == nil then return "0|no-auto-data" end
+  local kind = nil
+  if tonumber(op) == 2 then
+    local ok, v = pcall(function() return CS.Protocal.Cs.HomeOperateAutoWorkType.HoawtDel end)
+    if ok then kind = v end
+    if kind == nil then
+      local okc, cv = pcall(function() return CS.Protocal.Cs.HomeOperateAutoWorkType.__CastFrom(2) end)
+      if okc then kind = cv end
+    end
+  else
+    local ok, v = pcall(function() return CS.Protocal.Cs.HomeOperateAutoWorkType.HoawtAdd end)
+    if ok then kind = v end
+    if kind == nil then
+      local okc, cv = pcall(function() return CS.Protocal.Cs.HomeOperateAutoWorkType.__CastFrom(1) end)
+      if okc then kind = cv end
+    end
+  end
+  if kind == nil then return "0|no-enum" end
+  local ok, err = pcall(function()
+    auto:Req_OperateSeed(kind, tonumber(itemId), tonumber(itemNum), tonumber(guid) or 0, make_callback())
+  end)
+  if not ok then return "0|" .. tostring(err) end
+  return "1"
+end
+
+function M.exchange(guid1, guid2)
+  local fh = field_house()
+  if fh == nil then return "0|no-field-house" end
+  local auto = fh.auto
+  if auto == nil then return "0|no-auto-data" end
+  local ok, err = pcall(function()
+    auto:Req_ExchangeSeed(tonumber(guid1), tonumber(guid2))
+  end)
+  if not ok then return "0|" .. tostring(err) end
+  return "1"
+end
+
+package.loaded["__kogyoku_seedkeeper"] = M
+return "ok"
+]]
+
+local now = 0
+local tick_acc = 0
+local last_action_at = -OP_GAP
+local retry_at = 0
+local lua_mgr = nil
+local helper_ready = false
+local last_report = ""
+local last_state_json = ""
+local pending = nil
+local harvest_due = {}
+local last_claim_at = -CLAIM_COOLDOWN
+local state = nil
+local rules = nil
+local last_error = ""
+
+local function log_error(ctx, text)
+  if text ~= last_error then
+    last_error = text
+    ctx.log(text)
+  end
+end
+
+local function report(ctx, text)
+  if text ~= last_report then
+    last_report = text
+    ctx.report("active", text)
+  end
+end
+
+local function cfg_bool(ctx, key, def)
+  local v = ctx.setting(key, def)
+  if type(v) == "boolean" then return v end
+  local s = tostring(v or ""):lower()
+  if s == "true" or s == "1" or s == "yes" then return true end
+  if s == "false" or s == "0" or s == "no" then return false end
+  return def == true
+end
+
+local function cfg_text(ctx, key, def)
+  local v = ctx.setting(key, def)
+  if v == nil then return def or "" end
+  return tostring(v)
+end
+
+local function split_tokens(raw)
+  local out = {}
+  -- 先把中文逗号/分号与竖线统一成 ASCII 逗号，避免多字节字符放进 Lua 字符集时按字节误拆。
+  local s = tostring(raw or "")
+  s = s:gsub("，", ","):gsub("；", ","):gsub(";", ","):gsub("|", ",")
+  for token in s:gmatch("[^,]+") do
+    local t = token:match("^%s*(.-)%s*$")
+    if t ~= "" then out[#out + 1] = t end
+  end
+  return out
+end
+
+local function parse_rules(ctx)
+  local targets = split_tokens(cfg_text(ctx, "target_crops", DEFAULT_TARGETS))
+  if #targets == 0 then targets = split_tokens(DEFAULT_TARGETS) end
+  local fallback = split_tokens(cfg_text(ctx, "fallback_crops", ""))
+  return {
+    targets = targets,
+    fallback = fallback,
+    auto_harvest = cfg_bool(ctx, "auto_harvest", true),
+    auto_claim = cfg_bool(ctx, "auto_claim", true),
+  }
+end
+
+local function lua_exec(g, code)
+  lua_mgr = lua_mgr or g.find("Lens.Framework.Managers", "LuaManager")
+  if not lua_mgr then return nil end
+  local ok_s, started = pcall(g.invoke, lua_mgr, "IsLuaStarted", {})
+  if not ok_s or not started then return nil end
+  local ok_d, arr = pcall(g.invoke, lua_mgr, "DoString", { "System.String" }, code)
+  if not ok_d or arr == nil then return nil end
+  local ok_v, val = pcall(g.invoke, arr, "GetValue", { "System.Int32" }, 0)
+  if not ok_v then return nil end
+  return val
+end
+
+local function ensure_helper(g)
+  if helper_ready then
+    local chk = lua_exec(g, 'return package.loaded["__kogyoku_seedkeeper"] and "1" or "0"')
+    if chk == "1" then return true end
+    helper_ready = false
+  end
+  local res = lua_exec(g, GAME_HELPER_SRC)
+  if res == "ok" then
+    helper_ready = true
+    return true
+  end
+  return false
+end
+
+local function call_helper(g, expr)
+  if not ensure_helper(g) then return nil end
+  return lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; if not M then return "" end; return M.' .. expr)
+end
+
+local function parse_state(raw)
+  local st = {
+    field_guid = 0, max_slots = DEFAULT_MAX_SLOTS, warehouse = {}, bag = {}, bag_by_id = {},
+    rewards = 0, mature = {}, mature_set = {}, warehouse_sig = "", full_sig = "",
+    error = nil,
+  }
+  if type(raw) ~= "string" or raw == "" then
+    st.error = "状态读取失败"
+    return st
+  end
+  if raw:sub(1, 4) == "ERR|" then
+    st.error = raw
+    return st
+  end
+  local wparts = {}
+  local bparts = {}
+  local mparts = {}
+  local orders = {}
+  local order_set = {}
+  for line in raw:gmatch("[^\n]+") do
+    local tag = line:sub(1, 1)
+    if tag == "F" then
+      local guid, maxSlots = line:match("^F|(%d+)|(%d+)$")
+      if guid then st.field_guid = tonumber(guid) or 0 end
+      if maxSlots and tonumber(maxSlots) and tonumber(maxSlots) > 0 then
+        st.max_slots = tonumber(maxSlots)
+      end
+    elseif tag == "W" then
+      local sid, snum, sguid, cid, star, name = line:match("^W|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(.*)$")
+      if sid then
+        local entry = {
+          id = tonumber(sid), num = tonumber(snum) or 0, guid = tonumber(sguid) or 0,
+          crop_id = tonumber(cid) or 0, star = tonumber(star) or 0, name = name or "",
+        }
+        st.warehouse[#st.warehouse + 1] = entry
+        wparts[#wparts + 1] = string.format("%d:%d:%d", entry.id, entry.num, entry.guid)
+      end
+    elseif tag == "B" then
+      local sid, snum, cid, star, name = line:match("^B|(%d+)|(%d+)|(%d+)|(%d+)|(.*)$")
+      if sid then
+        local entry = {
+          id = tonumber(sid), num = tonumber(snum) or 0,
+          crop_id = tonumber(cid) or 0, star = tonumber(star) or 0, name = name or "",
+        }
+        st.bag[#st.bag + 1] = entry
+        st.bag_by_id[entry.id] = entry
+        bparts[#bparts + 1] = string.format("%d:%d", entry.id, entry.num)
+      end
+    elseif tag == "R" then
+      local n = line:match("^R|(%d+)$")
+      if n then st.rewards = tonumber(n) or 0 end
+    elseif tag == "H" then
+      local guid = line:match("^H|(%d+)$")
+      if guid then
+        local gval = tonumber(guid) or 0
+        if gval > 0 and not st.mature_set[gval] then
+          st.mature_set[gval] = true
+          st.mature[#st.mature + 1] = gval
+          mparts[#mparts + 1] = tostring(gval)
+        end
+      end
+    end
+  end
+  table.sort(mparts)
+  st.warehouse_sig = table.concat(wparts, ";")
+  st.full_sig = st.warehouse_sig .. "|" .. table.concat(bparts, ";") .. "|" .. tostring(st.rewards) .. "|" .. table.concat(mparts, ",")
+  return st
+end
+
+local function norm_name(s)
+  return tostring(s or ""):match("^%s*(.-)%s*$")
+end
+
+local function token_matches(token, rec)
+  local t = norm_name(token)
+  if t == "" then return false end
+  if t:match("^%d+$") then
+    return rec.crop_id == tonumber(t)
+  end
+  local name = norm_name(rec.name)
+  if name == "" then return false end
+  return name == t or name:lower() == t:lower()
+end
+
+local function resolve_rank(tokens, rec)
+  for i, token in ipairs(tokens or {}) do
+    if token_matches(token, rec) then return i end
+  end
+  return nil
+end
+
+local function collect_types(st)
+  local types = {}
+  for _, e in ipairs(st.warehouse) do
+    if not types[e.id] then
+      types[e.id] = { id = e.id, crop_id = e.crop_id, star = e.star, name = e.name, in_wh = true }
+    else
+      types[e.id].in_wh = true
+    end
+  end
+  for _, e in ipairs(st.bag) do
+    if not types[e.id] then
+      types[e.id] = { id = e.id, crop_id = e.crop_id, star = e.star, name = e.name, in_bag = true }
+    else
+      types[e.id].in_bag = true
+    end
+  end
+  return types
+end
+
+local function priority_less(a, b)
+  if a.star ~= b.star then return a.star > b.star end
+  if a.rank ~= b.rank then return a.rank < b.rank end
+  return a.id < b.id
+end
+
+local function build_plan(st, rules)
+  local types = collect_types(st)
+  local has_target = false
+  local has_fallback = false
+  for _, rec in pairs(types) do
+    if resolve_rank(rules.targets, rec) ~= nil then has_target = true end
+    if resolve_rank(rules.fallback, rec) ~= nil then has_fallback = true end
+  end
+  local mode, tokens
+  -- 暂存奖励里可能就有刚收获的目标种子，领取前不能切到兜底模式。
+  if has_target or st.rewards > 0 then
+    mode, tokens = "target", rules.targets
+  elseif has_fallback then
+    mode, tokens = "fallback", rules.fallback
+  else
+    mode, tokens = "idle", {}
+  end
+  local candidates = {}
+  for _, rec in pairs(types) do
+    local rank = resolve_rank(tokens, rec)
+    if rank ~= nil then
+      candidates[#candidates + 1] = {
+        id = rec.id, crop_id = rec.crop_id, star = rec.star, name = rec.name, rank = rank,
+      }
+    end
+  end
+  table.sort(candidates, priority_less)
+  local desired_ids, desired_set = {}, {}
+  for i, rec in ipairs(candidates) do
+    if i > st.max_slots then break end
+    desired_ids[#desired_ids + 1] = rec.id
+    desired_set[rec.id] = true
+  end
+  return {
+    mode = mode,
+    desired_ids = desired_ids,
+    desired_set = desired_set,
+    desired_list = candidates,
+  }
+end
+
+local function next_warehouse_action(st, plan)
+  local desired_set = plan.desired_set
+  local wh_seen = {}
+  local first_entry = {}
+  for _, e in ipairs(st.warehouse) do
+    if desired_set[e.id] and not wh_seen[e.id] then
+      wh_seen[e.id] = true
+      first_entry[e.id] = e
+    else
+      -- 不在目标集合内、或同类型重复槽位：退回背包
+      return {
+        kind = "del", key = "del:" .. tostring(e.id) .. ":" .. tostring(e.guid),
+        item_id = e.id, item_num = e.num, guid = e.guid,
+        text = string.format("退回种子 %s ×%d", e.name ~= "" and e.name or tostring(e.id), e.num),
+      }
+    end
+  end
+  for _, id in ipairs(plan.desired_ids) do
+    if not wh_seen[id] then
+      local bag = st.bag_by_id[id]
+      if bag and bag.num > 0 then
+        return {
+          kind = "add", key = "add:" .. tostring(id),
+          item_id = id, item_num = bag.num, guid = 0,
+          text = string.format("补入种子 %s ×%d", bag.name ~= "" and bag.name or tostring(id), bag.num),
+        }
+      end
+    end
+  end
+  -- 集合一致后检查顺序，按优先级冒泡交换。
+  if #st.warehouse == #plan.desired_ids then
+    for i = 1, #plan.desired_ids do
+      local want = plan.desired_ids[i]
+      local cur = st.warehouse[i]
+      if cur and cur.id ~= want then
+        local target = nil
+        for j = 1, #st.warehouse do
+          if st.warehouse[j].id == want then target = st.warehouse[j]; break end
+        end
+        if target and cur.guid ~= target.guid then
+          return {
+            kind = "exchange", key = "ex:" .. tostring(cur.guid) .. ":" .. tostring(target.guid),
+            guid1 = cur.guid, guid2 = target.guid,
+            text = "调整种子仓槽位顺序",
+          }
+        end
+        break
+      end
+    end
+  end
+  return nil
+end
+
+local function write_runtime_state(ctx, info)
+  if not ctx or type(ctx.write_state) ~= "function" or not state then return end
+  local wh_ids = {}
+  for _, e in ipairs(state.warehouse) do wh_ids[#wh_ids + 1] = tostring(e.id) end
+  local payload = string.format(
+    '{"schema":1,"mode":%s,"warehouse":%d,"max_slots":%d,"rewards":%d,"mature":%d,"warehouse_ids":[%s],"status":%s}',
+    '"' .. tostring(info.mode or "unknown") .. '"',
+    #state.warehouse,
+    state.max_slots,
+    state.rewards,
+    #state.mature,
+    table.concat(wh_ids, ","),
+    '"' .. tostring(info.text or ""):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub("\n", "\\n") .. '"'
+  )
+  if payload ~= last_state_json then
+    last_state_json = payload
+    pcall(ctx.write_state, "runtime.json", payload)
+  end
+end
+
+local function set_pending(action, sig_kind)
+  pending = {
+    base_wh = state and state.warehouse_sig or "",
+    base_rewards = state and state.rewards or 0,
+    base_mature = (state and action.guid and state.mature_set[action.guid]) and true or false,
+    deadline = now + OP_TIMEOUT,
+    sig_kind = sig_kind,
+  }
+  for k, v in pairs(action) do pending[k] = v end
+  last_action_at = now
+end
+
+local function pending_resolved()
+  if not pending or not state then return false end
+  if pending.kind == "harvest" then
+    return not state.mature_set[pending.guid]
+  elseif pending.kind == "claim" then
+    return state.rewards < pending.base_rewards or state.rewards == 0
+  else
+    return state.warehouse_sig ~= pending.base_wh
+  end
+end
+
+local function send_action(ctx, g, action)
+  local expr
+  if action.kind == "harvest" then
+    expr = string.format("harvest(%d)", action.guid)
+  elseif action.kind == "claim" then
+    expr = "claim()"
+  elseif action.kind == "add" then
+    expr = string.format("operate(1,%d,%d,0)", action.item_id, action.item_num)
+  elseif action.kind == "del" then
+    expr = string.format("operate(2,%d,%d,%d)", action.item_id, action.item_num, action.guid)
+  elseif action.kind == "exchange" then
+    expr = string.format("exchange(%d,%d)", action.guid1, action.guid2)
+  else
+    return false
+  end
+  local res = call_helper(g, expr)
+  if res == "1" then
+    set_pending(action, action.kind)
+    return true
+  end
+  local msg = tostring(res or "helper nil")
+  log_error(ctx, string.format("操作失败[%s]：%s", action.text or action.kind, msg))
+  retry_at = now + FAIL_RETRY
+  return false
+end
+
+local function choose_action(ctx, st, plan)
+  if now < retry_at then return nil end
+  -- 1. 种子仓库清理/补入/排序优先级最高，避免错误种子被种下。
+  local wh = next_warehouse_action(st, plan)
+  if wh then return wh end
+  -- 2. 暂存奖励里有收获产物/种子时先领取，再根据背包重新判断模式。
+  if rules.auto_claim and st.rewards > 0 and now - last_claim_at >= CLAIM_COOLDOWN then
+    return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
+  end
+  -- 3. 自动收获成熟作物。
+  if rules.auto_harvest and #st.mature > 0 then
+    for _, guid in ipairs(st.mature) do
+      local due = harvest_due[guid] or 0
+      if now >= due then
+        return { kind = "harvest", key = "harvest:" .. tostring(guid), guid = guid, text = "收获成熟作物" }
+      end
+    end
+  end
+  return nil
+end
+
+local function status_text(st, plan, action_text)
+  local mode_text
+  if plan.mode == "target" then
+    if st.rewards > 0 then mode_text = "目标模式（有待领取暂存）"
+    else mode_text = "目标模式" end
+  elseif plan.mode == "fallback" then
+    mode_text = "兜底模式（目标种子已耗尽）"
+  else
+    mode_text = "空闲"
+  end
+  local text = string.format("%s · 种子仓 %d/%d", mode_text, #st.warehouse, st.max_slots)
+  if st.rewards > 0 then text = text .. string.format(" · 暂存 %d 项", st.rewards) end
+  if #st.mature > 0 then text = text .. string.format(" · 待收获 %d", #st.mature) end
+  if action_text and action_text ~= "" then text = text .. " · " .. action_text end
+  if now < retry_at and last_error ~= "" then text = text .. " · 重试中" end
+  return text
+end
+
+function mod.on_start(ctx)
+  now = 0
+  tick_acc = 0
+  last_action_at = -OP_GAP
+  retry_at = 0
+  lua_mgr = nil
+  helper_ready = false
+  last_report = ""
+  last_state_json = ""
+  pending = nil
+  harvest_due = {}
+  last_claim_at = -CLAIM_COOLDOWN
+  state = nil
+  rules = parse_rules(ctx)
+  last_error = ""
+  report(ctx, "等待进入大世界")
+end
+
+function mod.on_tick(ctx, dt)
+  local step = math.min(math.max(dt or 0, 0), 1.0)
+  now = now + step
+  tick_acc = tick_acc + step
+  if tick_acc < TICK_GAP then return end
+  tick_acc = 0
+
+  rules = parse_rules(ctx)
+
+  if not ctx.world_ready() then
+    pending = nil
+    state = nil
+    report(ctx, "等待进入大世界")
+    return
+  end
+
+  local g = ctx.game
+  local raw = call_helper(g, "state()")
+  if raw == nil then
+    report(ctx, "等待游戏 Lua 环境")
+    return
+  end
+  state = parse_state(raw)
+  if state.error then
+    pending = nil
+    report(ctx, "等待耕作小屋数据")
+    return
+  end
+
+  if pending then
+    if pending_resolved() then
+      if pending.kind == "harvest" then
+        harvest_due[pending.guid] = now + HARVEST_COOLDOWN
+      elseif pending.kind == "claim" then
+        last_claim_at = now
+      end
+      pending = nil
+      last_error = ""
+    elseif now >= pending.deadline then
+      if pending.kind == "harvest" then
+        harvest_due[pending.guid or 0] = now + HARVEST_COOLDOWN
+      elseif pending.kind == "claim" then
+        last_claim_at = now
+      end
+      log_error(ctx, string.format("操作超时[%s]，稍后重试", pending.text or pending.kind))
+      pending = nil
+      retry_at = now + FAIL_RETRY
+    else
+      local plan = build_plan(state, rules)
+      local text = status_text(state, plan, pending.text)
+      write_runtime_state(ctx, { mode = plan.mode, text = text })
+      report(ctx, text)
+      return
+    end
+  end
+
+  -- 清理过期的作物冷却表
+  for guid, until_at in pairs(harvest_due) do
+    if until_at <= now and not state.mature_set[guid] then harvest_due[guid] = nil end
+  end
+
+  local plan = build_plan(state, rules)
+  local action = choose_action(ctx, state, plan)
+  if action and now - last_action_at >= OP_GAP then
+    if send_action(ctx, g, action) then
+      pending.base_rewards = state.rewards
+      pending.base_wh = state.warehouse_sig
+      pending.base_mature = state.mature_set[action.guid or 0] or false
+      local text = status_text(state, plan, action.text)
+      write_runtime_state(ctx, { mode = plan.mode, text = text })
+      report(ctx, text)
+      return
+    end
+    action = nil
+  end
+
+  local text = status_text(state, plan, nil)
+  write_runtime_state(ctx, { mode = plan.mode, text = text })
+  report(ctx, text)
+end
+
+function mod.on_stop(ctx)
+  pending = nil
+  lua_mgr = nil
+  helper_ready = false
+  state = nil
+  write_runtime_state(ctx, { mode = "stopped", text = "已停止" })
+  return true
+end
+
+return mod

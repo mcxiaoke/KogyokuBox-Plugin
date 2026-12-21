@@ -1,13 +1,14 @@
 {
   "id": "kogyoku.pets",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "protocol_version": 1,
   "entry": "KogyokuPetPlugin.exe",
   "mods": [
     "kogyoku.petbridge",
     "kibo.hudrange",
     "kogyoku.autoshop",
-    "kogyoku.teleport"
+    "kogyoku.teleport",
+    "kogyoku.seedkeeper"
   ]
 }
 
