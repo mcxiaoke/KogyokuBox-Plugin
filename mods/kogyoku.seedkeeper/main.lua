@@ -155,8 +155,10 @@ function M.state()
         local ok, s = pcall(function() return seeds[i] end)
         if ok and s ~= nil then
           local id = tonumber(s.itemId) or 0
-          if id > 0 then
-            wraw[#wraw + 1] = { id = id, num = tonumber(s.itemNum) or 0, guid = tonumber(s.guid) or 0 }
+          local num = tonumber(s.itemNum) or 0
+          local guid = tonumber(s.guid) or 0
+          if id > 0 and num > 0 and guid > 0 then
+            wraw[#wraw + 1] = { id = id, num = num, guid = guid }
             queue_meta(id)
           end
         end
@@ -454,12 +456,16 @@ local function parse_state(raw)
     elseif tag == "W" then
       local sid, snum, sguid, cid, star, name = line:match("^W|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(.*)$")
       if sid then
-        local entry = {
-          id = tonumber(sid), num = tonumber(snum) or 0, guid = tonumber(sguid) or 0,
-          crop_id = tonumber(cid) or 0, star = tonumber(star) or 0, name = name or "",
-        }
-        st.warehouse[#st.warehouse + 1] = entry
-        wparts[#wparts + 1] = string.format("%d:%d:%d", entry.id, entry.num, entry.guid)
+        local num = tonumber(snum) or 0
+        local guid = tonumber(sguid) or 0
+        if num > 0 and guid > 0 then
+          local entry = {
+            id = tonumber(sid), num = num, guid = guid,
+            crop_id = tonumber(cid) or 0, star = tonumber(star) or 0, name = name or "",
+          }
+          st.warehouse[#st.warehouse + 1] = entry
+          wparts[#wparts + 1] = string.format("%d:%d:%d", entry.id, entry.num, entry.guid)
+        end
       end
     elseif tag == "B" then
       local sid, snum, cid, star, name = line:match("^B|(%d+)|(%d+)|(%d+)|(%d+)|(.*)$")
