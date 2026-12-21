@@ -44,6 +44,8 @@ local function new_env(opts)
     files = {},
     fail_add = false,
     fail_harvest = false,
+    inject_budget_once = false,
+    budget_errors = 0,
     harvest_guid = opts.harvest_guid or 9001,
     daily_claim_target = opts.claim_target,
   }
@@ -172,7 +174,14 @@ local function new_env(opts)
   local ctx
   ctx = {
     game = g,
-    world_ready = function() return opts.ready ~= false end,
+    world_ready = function()
+      if state.inject_budget_once then
+        state.inject_budget_once = false
+        state.budget_errors = state.budget_errors + 1
+        error("kogyoku.seedkeeper/main.lua:483: Lua callback exceeded its 100 ms execution budget")
+      end
+      return opts.ready ~= false
+    end,
     setting = function(key, default)
       if settings[key] == nil then return default end
       return settings[key]
@@ -364,6 +373,23 @@ do
   -- 同为 1★，新月薯在配置中排在红茄前；金麦不是目标留在背包
   check("名称配置与自定义优先级生效", same_list(wh_ids(st), { 310016, 310026 }))
   check("非目标金麦留在背包", (st.bag[310001] or 0) == 1)
+end
+
+-- 8. 单帧回调超出 100ms 预算时只跳过该帧，不让整个模组失败
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    warehouse = {},
+    bag = { [310001] = 3 },
+  })
+  mod.on_start(ctx)
+  st.inject_budget_once = true
+  ticks(ctx, 0.6) -- 首个执行帧触发预算错误
+  check("预算错误被捕获并计数", st.budget_errors == 1)
+  check("预算错误后模组保持运行", st.last_status ~= nil and st.last_status:find("跳过", 1, true) ~= nil)
+  ticks(ctx, 4.0)
+  check("下一帧恢复并正常维护种子仓", same_list(wh_ids(st), { 310001 }))
+  check("预算错误日志已记录", type(st.last_log) == "string" and st.last_log:find("100ms", 1, true) ~= nil)
 end
 
 if failed > 0 then

@@ -4,7 +4,9 @@
 
 local mod = { manages_status = true }
 
-local TICK_GAP = 0.25
+local TICK_GAP = 0.5
+local RULES_GAP = 2.0
+local STATE_WRITE_GAP = 1.0
 local OP_GAP = 0.30
 local OP_TIMEOUT = 2.5
 local FAIL_RETRY = 2.5
@@ -304,18 +306,23 @@ return "ok"
 
 local now = 0
 local tick_acc = 0
+local rules_acc = 0
 local last_action_at = -OP_GAP
 local retry_at = 0
 local lua_mgr = nil
 local helper_ready = false
 local last_report = ""
 local last_state_json = ""
+local pending_state_json = nil
+local last_state_write_at = -STATE_WRITE_GAP
 local pending = nil
 local harvest_due = {}
 local last_claim_at = -CLAIM_COOLDOWN
 local state = nil
 local rules = nil
 local last_error = ""
+local tick_stage = "idle"
+local last_budget_log_at = -10
 
 local function log_error(ctx, text)
   if text ~= last_error then
@@ -382,23 +389,26 @@ local function lua_exec(g, code)
   return val
 end
 
-local function ensure_helper(g)
-  if helper_ready then
-    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; return (M and M._ver == 4) and "1" or "0"')
-    if chk == "1" then return true end
-    helper_ready = false
-  end
+local function install_helper(g)
   local res = lua_exec(g, GAME_HELPER_SRC)
   if res == "ok" then
     helper_ready = true
     return true
   end
+  helper_ready = false
   return false
 end
 
+-- 正常情况下每帧只做一次 DoString；不再每帧先发一次版本探测。
+-- 如果游戏 Lua 侧被清空导致取不到 helper，再重新安装并重试一次。
 local function call_helper(g, expr)
-  if not ensure_helper(g) then return nil end
-  return lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; if not M then return "" end; return M.' .. expr)
+  if not helper_ready and not install_helper(g) then return nil end
+  local code = 'local M=package.loaded["__kogyoku_seedkeeper"]; if not M then return "" end; return M.' .. expr
+  local res = lua_exec(g, code)
+  if (res == nil or res == "") and install_helper(g) then
+    res = lua_exec(g, code)
+  end
+  return res
 end
 
 local function parse_state(raw)
@@ -616,6 +626,15 @@ local function next_warehouse_action(st, plan)
   return nil
 end
 
+local function flush_runtime_state(ctx, payload, force)
+  if payload == nil then return end
+  if not force and now - last_state_write_at < STATE_WRITE_GAP then return end
+  pending_state_json = nil
+  last_state_json = payload
+  last_state_write_at = now
+  pcall(ctx.write_state, "runtime.json", payload)
+end
+
 local function write_runtime_state(ctx, info)
   if not ctx or type(ctx.write_state) ~= "function" or not state then return end
   local wh_ids = {}
@@ -630,10 +649,13 @@ local function write_runtime_state(ctx, info)
     table.concat(wh_ids, ","),
     '"' .. tostring(info.text or ""):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub("\n", "\\n") .. '"'
   )
-  if payload ~= last_state_json then
-    last_state_json = payload
-    pcall(ctx.write_state, "runtime.json", payload)
+  if payload == last_state_json then
+    pending_state_json = nil
+    return
   end
+  pending_state_json = payload
+  -- 状态文件写入走同步落盘，限制频率，避免频繁切换文案时在回调内触发磁盘抖动。
+  flush_runtime_state(ctx, pending_state_json, false)
 end
 
 local function set_pending(action, sig_kind)
@@ -674,11 +696,14 @@ local function send_action(ctx, g, action)
   else
     return false
   end
+  -- 先登记 pending 再发请求：即使本帧在请求返回后被预算保护中断，
+  -- 下一帧也会按已发出来等待状态变化，不会重复发同一个操作。
+  set_pending(action, action.kind)
   local res = call_helper(g, expr)
   if res == "1" then
-    set_pending(action, action.kind)
     return true
   end
+  pending = nil
   local msg = tostring(res or "helper nil")
   log_error(ctx, string.format("操作失败[%s]：%s", action.text or action.kind, msg))
   retry_at = now + FAIL_RETRY
@@ -727,30 +752,35 @@ end
 function mod.on_start(ctx)
   now = 0
   tick_acc = 0
+  rules_acc = 0
   last_action_at = -OP_GAP
   retry_at = 0
   lua_mgr = nil
   helper_ready = false
   last_report = ""
   last_state_json = ""
+  pending_state_json = nil
+  last_state_write_at = -STATE_WRITE_GAP
   pending = nil
   harvest_due = {}
   last_claim_at = -CLAIM_COOLDOWN
   state = nil
   rules = parse_rules(ctx)
   last_error = ""
+  tick_stage = "idle"
+  last_budget_log_at = -10
   report(ctx, "等待进入大世界")
 end
 
-function mod.on_tick(ctx, dt)
-  local step = math.min(math.max(dt or 0, 0), 1.0)
-  now = now + step
-  tick_acc = tick_acc + step
-  if tick_acc < TICK_GAP then return end
-  tick_acc = 0
+local function tick_body(ctx, step)
+  rules_acc = rules_acc + step
+  tick_stage = "config"
+  if rules == nil or rules_acc >= RULES_GAP then
+    rules = parse_rules(ctx)
+    rules_acc = 0
+  end
 
-  rules = parse_rules(ctx)
-
+  tick_stage = "world"
   if not ctx.world_ready() then
     pending = nil
     state = nil
@@ -758,12 +788,14 @@ function mod.on_tick(ctx, dt)
     return
   end
 
+  tick_stage = "state"
   local g = ctx.game
   local raw = call_helper(g, "state()")
   if raw == nil then
     report(ctx, "等待游戏 Lua 环境")
     return
   end
+  tick_stage = "parse"
   state = parse_state(raw)
   if state.error then
     pending = nil
@@ -776,6 +808,7 @@ function mod.on_tick(ctx, dt)
     return
   end
 
+  tick_stage = "pending"
   if pending then
     if pending_resolved() then
       if pending.kind == "harvest" then
@@ -795,8 +828,10 @@ function mod.on_tick(ctx, dt)
       pending = nil
       retry_at = now + FAIL_RETRY
     else
+      tick_stage = "plan"
       local plan = build_plan(state, rules)
       local text = status_text(state, plan, pending.text)
+      tick_stage = "write"
       write_runtime_state(ctx, { mode = plan.mode, text = text })
       report(ctx, text)
       return
@@ -808,14 +843,14 @@ function mod.on_tick(ctx, dt)
     if until_at <= now and not state.mature_set[guid] then harvest_due[guid] = nil end
   end
 
+  tick_stage = "plan"
   local plan = build_plan(state, rules)
   local action = choose_action(ctx, state, plan)
   if action and now - last_action_at >= OP_GAP then
+    tick_stage = "action:" .. tostring(action.kind)
     if send_action(ctx, g, action) then
-      pending.base_rewards = state.rewards
-      pending.base_wh = state.warehouse_sig
-      pending.base_mature = state.mature_set[action.guid or 0] or false
       local text = status_text(state, plan, action.text)
+      tick_stage = "write"
       write_runtime_state(ctx, { mode = plan.mode, text = text })
       report(ctx, text)
       return
@@ -823,9 +858,34 @@ function mod.on_tick(ctx, dt)
     action = nil
   end
 
+  tick_stage = "write"
   local text = status_text(state, plan, nil)
   write_runtime_state(ctx, { mode = plan.mode, text = text })
   report(ctx, text)
+end
+
+function mod.on_tick(ctx, dt)
+  local step = math.min(math.max(dt or 0, 0), 1.0)
+  now = now + step
+  tick_acc = tick_acc + step
+  if tick_acc < TICK_GAP then return end
+  tick_acc = 0
+
+  -- 游戏主线程偶发卡顿或磁盘/系统抢占会把单帧墙钟时间推过 100ms 预算。
+  -- 这里把单帧超时收敛为“跳过这一帧”，保留 pending/状态，下一帧继续，而不是让整个模组永久失败。
+  local ok, err = xpcall(function() tick_body(ctx, step) end, function(e) return tostring(e) end)
+  if not ok then
+    local msg = tostring(err or "unknown error")
+    if msg:find("100 ms execution budget", 1, true) then
+      if now - last_budget_log_at >= 5 then
+        last_budget_log_at = now
+        ctx.log(string.format("回调超出 100ms 预算，已跳过本帧并继续运行（阶段：%s）", tostring(tick_stage)))
+      end
+      ctx.report("active", "本帧超出回调预算，已自动跳过并继续运行")
+    else
+      error(msg, 0)
+    end
+  end
 end
 
 function mod.on_stop(ctx)
@@ -833,7 +893,11 @@ function mod.on_stop(ctx)
   lua_mgr = nil
   helper_ready = false
   state = nil
-  write_runtime_state(ctx, { mode = "stopped", text = "已停止" })
+  pending_state_json = nil
+  if ctx and type(ctx.write_state) == "function" then
+    pcall(ctx.write_state, "runtime.json",
+      '{"schema":1,"mode":"stopped","warehouse":0,"max_slots":12,"rewards":0,"mature":0,"warehouse_ids":[],"status":"已停止"}')
+  end
   return true
 end
 
