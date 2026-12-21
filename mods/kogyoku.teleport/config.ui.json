@@ -1,7 +1,7 @@
 {
     "schema":  1,
     "title":  "追踪传送",
-    "description":  "按 F12 传送到游戏当前追踪目标；也支持输入坐标、大地图光标与自定义点位（仅当前地图）。",
+    "description":  "按 F12 传送到游戏当前追踪目标，F11 传送到最近特殊奇波；也支持输入坐标、大地图光标与自定义点位（仅当前地图）。",
     "fields":  [
                    {
                        "key":  "point_name",
@@ -49,10 +49,10 @@
                        "advanced":  true
                    },
                    {
-                       "key":  "hotkey_save",
+                       "key":  "hotkey_special",
                        "type":  "hotkey",
                        "group":  "快捷键",
-                       "label":  "保存当前位置为点位",
+                       "label":  "传送到最近特殊奇波",
                        "default":  {
                                        "key":  26,
                                        "control":  false,

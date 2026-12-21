@@ -745,7 +745,7 @@ local function ground_mask()
   if ground_mask_cache ~= nil then return ground_mask_cache end
   local mask = 0
   pcall(function()
-    for _, name in ipairs({ "Default", "Terrain", "Brush", "Home" }) do
+    for _, name in ipairs({ "Default", "Terrain", "Brush", "Home", "Water" }) do
       local layer = CS.UnityEngine.LayerMask.NameToLayer(name)
       if type(layer) == "number" and layer >= 0 then
         mask = mask | (1 << layer)
@@ -764,13 +764,24 @@ local function broad_surface(tx, tz, ref_y, search_h)
   local ok, hits = pcall(function()
     local origin = CS.UnityEngine.Vector3(tx, top, tz)
     local down = CS.UnityEngine.Vector3(0, -1, 0)
-    return CS.UnityEngine.Physics.RaycastAll(origin, down, dist, mask, 1)
+    -- xLua 不会把数字自动转成 QueryTriggerInteraction 枚举，必须显式传枚举值；
+    -- 水面碰撞体是触发器，需要 Collide 才会命中。
+    local collide = CS.UnityEngine.QueryTriggerInteraction.Collide
+    return CS.UnityEngine.Physics.RaycastAll(origin, down, dist, mask, collide)
   end)
+  if not ok or hits == nil then
+    ok, hits = pcall(function()
+      local origin = CS.UnityEngine.Vector3(tx, top, tz)
+      local down = CS.UnityEngine.Vector3(0, -1, 0)
+      return CS.UnityEngine.Physics.RaycastAll(origin, down, dist, mask)
+    end)
+  end
   if not ok or hits == nil then return nil end
   local count = 0
   pcall(function() count = hits.Length end)
   local ref = ref_y or 0
-  local best, best_dy = nil, nil
+  local tol = 0.5
+  local below, above = nil, nil
   for i = 0, count - 1 do
     local hit = nil
     pcall(function() hit = hits[i] end)
@@ -784,16 +795,18 @@ local function broad_surface(tx, tz, ref_y, search_h)
         if nm then ny = nm.y end
       end)
       if type(y) == "number" and type(ny) == "number" and ny >= 0.65 then
-        -- 多层地形（山洞、桥底、楼房）下同时会打到顶面和地板：
-        -- 取离参考高度最近的一层，避免 y=0 的平面坐标被吸到山顶或屋顶。
-        local dy = math.abs(y - ref)
-        if best == nil or dy < best_dy or (dy == best_dy and y < best) then
-          best, best_dy = y, dy
+        if y <= ref + tol then
+          -- 优先落在参考高度及其下方的最近一层：山洞/桥底取地板，
+          -- 空中的飞行奇波取正下方水面或地面，不会吸到上方的高空碰撞体/屋顶。
+          if below == nil or y > below then below = y end
+        elseif above == nil or y < above then
+          -- 参考高度下方没有碰撞面（如 y=0 的平面坐标）时取最低的有效面。
+          above = y
         end
       end
     end
   end
-  return best
+  return below or above
 end
 
 local function call_any(cls, inst, name, ...)

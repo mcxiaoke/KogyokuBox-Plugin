@@ -29,7 +29,7 @@ local tracked_next = 0
 local opts = nil
 local opts_next = 0
 local last_revision = ""
-local last_key = { tracked = false, map = false, save = false, selected = false }
+local last_key = { tracked = false, map = false, special = false, selected = false }
 local last_report = ""
 local report_clock = -1
 local last_result = nil
@@ -182,7 +182,7 @@ local function load_opts(ctx)
   return {
     tracked = read_hotkey(ctx, "hotkey_tracked", 123),
     map = read_hotkey(ctx, "hotkey_map", 121),
-    save = read_hotkey(ctx, "hotkey_save", 122),
+    special = read_hotkey(ctx, "hotkey_special", 122),
     selected = read_hotkey(ctx, "hotkey_selected", 0),
   }
 end
@@ -909,8 +909,179 @@ local function start_map_teleport(ctx, g)
   end
 end
 
+local SPECIAL_NONE = {}
+
+local function special_kind_label(st, ci)
+  if st == 1 then return "异色" end
+  if st == 2 then return "闪光" end
+  if st == 3 then return "闪光异色" end
+  if st == 4 then return "星彩" end
+  if st == 5 then return "闪光星彩" end
+  if ci and ci ~= 0 then return "星彩" end
+  return "特殊"
+end
+
+local function g_call(g, obj, method, sig, ...)
+  local ok, v = pcall(g.invoke, obj, method, sig, ...)
+  if ok then return v end
+  return nil
+end
+
+local function g_get(g, obj, field)
+  local ok, v = pcall(g.get, obj, field)
+  if ok then return v end
+  return nil
+end
+
+local function g_vec3(g, v)
+  if not v then return nil end
+  local x, y, z = g_get(g, v, "x"), g_get(g, v, "y"), g_get(g, v, "z")
+  if finite_num(x) and finite_num(y) and finite_num(z) then return x, y, z end
+  return nil
+end
+
+local function host_hud_positions(g, manager)
+  local map = {}
+  if not manager then return map end
+  local dict = g_get(g, manager, "m_MainScreenTipsTargets")
+  if not dict then return map end
+  local vals = g_call(g, dict, "get_Values", SPECIAL_NONE)
+  local en = vals and g_call(g, vals, "GetEnumerator", SPECIAL_NONE)
+  if not en then return map end
+  pcall(function()
+    while g_call(g, en, "MoveNext", SPECIAL_NONE) == true do
+      local t = g_call(g, en, "get_Current", SPECIAL_NONE)
+      if t then
+        local oid = g_get(g, t, "WorldMapId")
+        if type(oid) == "number" and oid > 0 and g_get(g, t, "HasRefreshPosition") == true then
+          local x, y, z = g_vec3(g, g_get(g, t, "RefreshPosition"))
+          if x and (x ~= 0 or y ~= 0 or z ~= 0) then
+            map[oid] = { x = x, y = y, z = z }
+          end
+        end
+      end
+    end
+  end)
+  pcall(function() g.invoke(en, "Dispose", SPECIAL_NONE) end)
+  return map
+end
+
+local function host_static_pos(g, wid, oid)
+  local tbl = g.find("Azur.Gameplay.Table", "TDWorldmapTable")
+  if not tbl then return nil end
+  local row = g_call(g, tbl, "GetDataNullable", { "System.Int32", "System.Int32" }, oid, wid)
+  if not row then return nil end
+  return g_vec3(g, g_call(g, row, "get_Position", SPECIAL_NONE))
+end
+
+local function find_nearest_special(g, wid, px, pz)
+  local wt = g.find("Lens.Gameplay.Modules.Azur", "AzurWorld")
+  if not wt then return "err:no_world" end
+  local svc = g_call(g, wt, "get_service", SPECIAL_NONE)
+  local map_svc = svc and g_get(g, svc, "map")
+  local srv = map_svc and g_get(g, map_svc, "m_Server")
+  local dict = srv and g_get(g, srv, "m_ObjectServerDatas")
+  local manager = g_call(g, wt, "get_SpecialMonsterHudManager", SPECIAL_NONE)
+  local hud = host_hud_positions(g, manager)
+  local function had_valid(oid)
+    if not manager or type(oid) ~= "number" or oid <= 0 then return nil end
+    local hv = g_call(g, manager, "hadVaildSpecialMon",
+      { "System.Int32", "System.Boolean" }, oid, false)
+    if type(hv) == "boolean" then return hv end
+    return nil
+  end
+  local best, best_d = nil, nil
+  local function add_candidate(oid, x, y, z, st, ci)
+    if type(oid) ~= "number" or oid <= 0 then return end
+    if not finite_num(x) or not finite_num(y) or not finite_num(z) then return end
+    if math.abs(x) > 1e6 or math.abs(y) > 1e6 or math.abs(z) > 1e6 then return end
+    if x == 0 and y == 0 and z == 0 then return end
+    local d = 0
+    if px and pz then
+      local dx, dz = x - px, z - pz
+      d = dx * dx + dz * dz
+    end
+    if not best or d < best_d then
+      best = { oid = oid, x = x, y = y, z = z, dist = math.sqrt(d), kind = special_kind_label(st, ci) }
+      best_d = d
+    end
+  end
+  if dict then
+    local vals = g_call(g, dict, "get_Values", SPECIAL_NONE)
+    local en = vals and g_call(g, vals, "GetEnumerator", SPECIAL_NONE)
+    if en then
+      pcall(function()
+        while g_call(g, en, "MoveNext", SPECIAL_NONE) == true do
+          local obj = g_call(g, en, "get_Current", SPECIAL_NONE)
+          if obj then
+            local oid = tonumber(g_get(g, obj, "objectId")) or 0
+            local sd = g_get(g, obj, "_syncData")
+            if sd then
+              local st = tonumber(g_get(g, sd, "<SpecialType>k__BackingField")) or 0
+              local sv = tonumber(g_get(g, sd, "<SpecialValue>k__BackingField")) or 0
+              local ci = tonumber(g_get(g, sd, "<ColorfulId>k__BackingField")) or 0
+              if st ~= 0 or sv ~= 0 or ci ~= 0 then
+                local valid = had_valid(oid)
+                if valid == nil then valid = g_get(g, obj, "complete") ~= true end
+                if valid then
+                  local x, y, z = nil, nil, nil
+                  local hp = hud[oid]
+                  if hp then x, y, z = hp.x, hp.y, hp.z end
+                  if not x then
+                    x, y, z = g_vec3(g, g_get(g, obj, "bornPosition"))
+                    if x and x == 0 and y == 0 and z == 0 then x, y, z = nil, nil, nil end
+                  end
+                  if not x then x, y, z = host_static_pos(g, wid, oid) end
+                  add_candidate(oid, x, y, z, st, ci)
+                end
+              end
+            end
+          end
+        end
+      end)
+      pcall(function() g.invoke(en, "Dispose", SPECIAL_NONE) end)
+    end
+  end
+  if not best then return "none" end
+  return string.format("ok|%.3f|%.3f|%.3f|%s|%d|%.1f",
+    best.x, best.y, best.z, best.kind, best.oid, best.dist)
+end
+
+local function start_special_teleport(ctx, g)
+  local ok, err = ensure_can_start(ctx, g)
+  if not ok then set_result(err); return end
+  local raw = find_nearest_special(g, world.wid, world.x, world.z)
+  log(ctx, "最近特殊奇波扫描: " .. tostring(raw))
+  local f = split_fields(raw)
+  local status = f[1] or ""
+  if status ~= "ok" then
+    local text = "当前地图没有发现特殊奇波"
+    if status == "err:no_world" then
+      text = "当前地图数据不可用"
+    elseif status ~= "none" then
+      log(ctx, "最近特殊奇波读取失败: " .. tostring(raw))
+      text = "特殊奇波扫描失败"
+    end
+    set_result(text)
+    return
+  end
+  local x, y, z = tonumber(f[2]), tonumber(f[3]), tonumber(f[4])
+  local kind = f[5] ~= "" and f[5] or "特殊"
+  local oid = tonumber(f[6]) or 0
+  local dist = tonumber(f[7]) or 0
+  if not coords_valid(x, y, z) then
+    set_result("最近特殊奇波坐标无效")
+    return
+  end
+  local label = string.format("最近特殊奇波：%s (%d米) %s", kind, math.floor(dist + 0.5), fmt_coords(x, y, z))
+  log(ctx, string.format("最近特殊奇波: kind=%s oid=%d dist=%.1f pos=(%.2f,%.2f,%.2f) 地图=%d",
+    kind, oid, dist, x, y, z, world.wid))
+  local started, berr = begin_tp(ctx, g, "special", x, y, z, label, "ground")
+  if not started then set_result(berr or "传送失败") end
+end
+
 local function handle_hotkeys(ctx, g, edges)
-  if not (edges.tracked or edges.map or edges.save or edges.selected) then return end
+  if not (edges.tracked or edges.map or edges.special or edges.selected) then return end
   if call_bridge(g, "focused()") ~= "1" then return end
   if not ctx.world_ready() then return end
   if edges.tracked then
@@ -921,8 +1092,8 @@ local function handle_hotkeys(ctx, g, edges)
     start_map_teleport(ctx, g)
     return
   end
-  if edges.save then
-    save_current_point(ctx, g)
+  if edges.special then
+    start_special_teleport(ctx, g)
     return
   end
   if edges.selected then
@@ -999,7 +1170,7 @@ function mod.on_start(ctx)
   opts = load_opts(ctx)
   opts_next = 0
   last_revision = tostring(ctx.setting("revision", "") or "")
-  last_key = { tracked = false, map = false, save = false, selected = false }
+  last_key = { tracked = false, map = false, special = false, selected = false }
   last_report = ""
   report_clock = -1
   last_result = nil
@@ -1103,7 +1274,7 @@ function mod.on_stop(ctx)
   helper_ready = false
   lua_mgr = nil
   catalog_map = nil
-  last_key = { tracked = false, map = false, save = false, selected = false }
+  last_key = { tracked = false, map = false, special = false, selected = false }
   return true
 end
 

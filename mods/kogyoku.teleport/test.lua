@@ -20,6 +20,7 @@ local function new_env(opts)
     tracked = opts.tracked or "idle|200",
     focused = opts.focused ~= false,
     map_cursor = opts.map_cursor or "err:no_map",
+    special = opts.special,
     tp_start_result = opts.tp_start_result,
     reported = "",
     not_ready = opts.not_ready or false,
@@ -33,7 +34,7 @@ local function new_env(opts)
     selected_points = "",
     hotkey_tracked_vk = "123",
     hotkey_map_vk = "121",
-    hotkey_save_vk = "122",
+    hotkey_special_vk = "122",
     hotkey_selected_vk = "0",
     close_map = "true",
     ground_search_height = "200",
@@ -111,13 +112,55 @@ local function new_env(opts)
   end
 
   local mgr = { tag = "LuaManager" }
+  local world_cls = { tag = "AzurWorld" }
+  local special_manager = {
+    tag = "SpecialMonsterHudManager",
+    hadVaildSpecialMon = function() return state.special ~= nil end,
+  }
+  local get_iter = {idx = 0}
+  function get_iter:GetEnumerator()
+    local idx = 0
+    return {
+      MoveNext = function()
+        if state.special ~= nil and idx == 0 then idx = 1; return true end
+        return false
+      end,
+      get_Current = function()
+        local s = state.special
+        return {
+          objectId = s.oid,
+          complete = false,
+          _syncData = { ["<SpecialType>k__BackingField"] = s.st or 0,
+                        ["<SpecialValue>k__BackingField"] = 0,
+                        ["<ColorfulId>k__BackingField"] = s.ci or 0 },
+          bornPosition = { x = s.x, y = s.y, z = s.z },
+        }
+      end,
+      Dispose = function() end,
+    }
+  end
+  local server_map = { m_ObjectServerDatas = get_iter }
+  local scene_service = { map = { m_Server = server_map } }
   local g = {
     find = function(ns, name)
       if name == "LuaManager" then return mgr end
+      if name == "AzurWorld" then return world_cls end
+    end,
+    get = function(obj, field)
+      if type(obj) == "table" then return obj[field] end
     end,
     invoke = function(obj, method, sig, arg1)
       if method == "IsLuaStarted" then return true end
       if method == "GetValue" then return obj[1] end
+      if obj == world_cls and method == "get_service" then return scene_service end
+      if obj == world_cls and method == "get_SpecialMonsterHudManager" then return special_manager end
+      if obj == special_manager and method == "hadVaildSpecialMon" then return state.special ~= nil end
+      if obj == get_iter and method == "get_Values" then
+        return { GetEnumerator = function() return get_iter:GetEnumerator() end }
+      end
+      if method == "GetEnumerator" and type(obj) == "table" and obj.GetEnumerator then return obj:GetEnumerator() end
+      if method == "MoveNext" and type(obj) == "table" and obj.MoveNext then return obj:MoveNext() end
+      if method == "get_Current" and type(obj) == "table" and obj.get_Current then return obj:get_Current() end
       if method == "DoString" then
         local code = tostring(arg1 or "")
         if code:find('M and M._ver == 1', 1, true) then
@@ -372,12 +415,23 @@ tick(ctx14, 1)
 press(ctx14, st14, 121)
 check("大地图不是当前地图时拒绝", #st14.tp_calls == 0 and contains(st14.reported, "大地图显示的不是当前地图"))
 
--- 12. F11 保存点位热键
-local ctx15, st15, set15 = new_env({ settings = { point_name = "快捷键点" } })
+-- 12. F11 传送到最近特殊奇波
+local ctx15, st15 = new_env({ special = { oid = 500123, st = 4, x = 120.5, y = 45.0, z = -80.25 } })
 mod.on_start(ctx15)
 tick(ctx15, 1)
 press(ctx15, st15, 122)
-check("F11 热键保存当前位置", st15.files["points.json"] ~= nil and contains(st15.files["points.json"], "快捷键点"))
+check("F11 热键传送到最近特殊奇波", #st15.tp_calls == 1
+  and st15.tp_calls[1].x == 120.5 and st15.tp_calls[1].y == 45.0 and st15.tp_calls[1].z == -80.25
+  and st15.tp_calls[1].mode == "ground")
+tick(ctx15, 2)
+check("最近特殊奇波传送完成提示", contains(st15.reported, "已传送至最近特殊奇波")
+  and contains(st15.reported, "星彩"))
+
+local ctx15b, st15b = new_env()
+mod.on_start(ctx15b)
+tick(ctx15b, 1)
+press(ctx15b, st15b, 122)
+check("没有特殊奇波时不传送并提示", #st15b.tp_calls == 0 and contains(st15b.reported, "当前地图没有发现特殊奇波"))
 
 -- 14. 跨世界追踪任务：其他地图的任务目标先走原生任务跳转，到达后地图内传送
 local CROSS_RAW = "tracking|101|251|0|206001|0|129.68|2.15|110.48|跨图任务|206001|task"
