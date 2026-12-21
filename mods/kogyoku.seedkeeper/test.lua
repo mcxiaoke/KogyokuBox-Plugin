@@ -109,7 +109,7 @@ local function new_env(opts)
           state.helper_loaded = true
           return { "ok" }
         end
-        if code:find('M._ver == 3', 1, true) then
+        if code:find('M._ver == 4', 1, true) then
           return { state.helper_loaded and "1" or "0" }
         end
         if code:find("M.state()", 1, true) then

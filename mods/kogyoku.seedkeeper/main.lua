@@ -220,6 +220,10 @@ end
 function M.harvest(guid)
   local fh, dict = field_house()
   if fh == nil or dict == nil then return "0|no-field-house" end
+  local by_pet = false
+  if fh.auto ~= nil then
+    pcall(function() by_pet = (tonumber(fh.auto.harvestPetGuid) or 0) > 0 end)
+  end
   local target = nil
   local e = dict:GetEnumerator()
   while e:MoveNext() do
@@ -229,7 +233,9 @@ function M.harvest(guid)
   pcall(function() e:Dispose() end)
   if target == nil or target.crop == nil then return "0|no-crop" end
   local ok, err = pcall(function()
-    target.crop:Req_Harvest(make_callback(), false)
+    -- 有派驻收获奇波时按奇波收获发送，服务器才会套用收获位奇波的 SeedHarvest 等加成；
+    -- 没有派驻时退回玩家收获，保证仍能正常收下成熟作物。
+    target.crop:Req_Harvest(make_callback(), by_pet)
   end)
   if not ok then return "0|" .. tostring(err) end
   return "1"
@@ -291,7 +297,7 @@ function M.exchange(guid1, guid2)
   return "1"
 end
 
-M._ver = 3
+M._ver = 4
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
@@ -378,7 +384,7 @@ end
 
 local function ensure_helper(g)
   if helper_ready then
-    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; return (M and M._ver == 3) and "1" or "0"')
+    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; return (M and M._ver == 4) and "1" or "0"')
     if chk == "1" then return true end
     helper_ready = false
   end
