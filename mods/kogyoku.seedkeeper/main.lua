@@ -20,7 +20,7 @@ local meta_cache = {}
 local meta_pending = {}
 local meta_pending_set = {}
 local meta_pending_head = 1
-local META_CHUNK = 8
+local META_CHUNK = 20
 
 local function seed_lua_tpl()
   if seed_tpl_cache == nil then
@@ -291,7 +291,7 @@ function M.exchange(guid1, guid2)
   return "1"
 end
 
-M._ver = 2
+M._ver = 3
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
@@ -378,7 +378,7 @@ end
 
 local function ensure_helper(g)
   if helper_ready then
-    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; return (M and M._ver == 2) and "1" or "0"')
+    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_seedkeeper"]; return (M and M._ver == 3) and "1" or "0"')
     if chk == "1" then return true end
     helper_ready = false
   end
