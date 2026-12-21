@@ -331,5 +331,35 @@ assert(encoded_uid_out:find('"player_uid":%s*"14682748123"'), "player_uid 应为
 L_PlayerStore = nil
 L_PlayerManager = nil
 
+-- 采集中途停止模组时，cancel 必须触发 publish 释放 C++ active 状态并清理临时上下文。
+do
+  local canceled_id, canceled_err, cleaned = nil, nil, false
+  local pending_id = 301
+  local tick_fn, cancel_fn = dispatch(function(code)
+    if code:find("__kogyoku_pet_plugin_ctx", 1, true) and code:find("nil", 1, true) then
+      cleaned = true
+      return
+    end
+    return "ready"
+  end, function()
+    return "world1:role1"
+  end, function()
+    local id = pending_id
+    pending_id = nil
+    return id
+  end, function(id, payload, err)
+    assert(payload == nil)
+    canceled_id = id
+    canceled_err = err
+  end)
+  tick_fn() -- 领任务进入 active
+  assert(canceled_id == nil)
+  assert(cancel_fn("数据同步模组已停用") == true)
+  assert(canceled_id == 301 and canceled_err == "数据同步模组已停用", "cancel 应回传错误释放 C++ 任务")
+  assert(cleaned == true, "cancel 应清理临时上下文")
+  assert(cancel_fn("重复调用") == false)
+end
+
+
 
 

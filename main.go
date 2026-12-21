@@ -49,6 +49,7 @@ func runMode(command string, args []string) (int, bool) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		if err := runRuntimeBridge(ctx); err != nil {
+			writeBridgeLog("bridge", "BRIDGE_START_FAILED err=%v", err)
 			fmt.Fprintln(os.Stderr, err)
 			return 1, true
 		}
@@ -122,12 +123,22 @@ func collectPets() (json.RawMessage, json.RawMessage, error) {
 }
 
 func collectPetsWithScope(scope string) (json.RawMessage, json.RawMessage, bool, error) {
-	running, err := gameRunning()
-	if err != nil {
-		return nil, nil, false, err
+	// 优先直接向同步桥发起读取：只要游戏内同步组件已打通心跳即可正常采集，
+	// 不因提权差异或区服进程名变化被误拦截；仅当未就绪时再检测游戏进程以给出更准确原因。
+	pets, inv, unchanged, err := readRuntimePetsWithScope(scope)
+	if err == nil {
+		return pets, inv, unchanged, nil
 	}
-	if !running {
-		return nil, nil, false, fmt.Errorf("%w：未检测到运行中的《蓝色星原：旅谣》", errRuntimeNotReady)
+	if !errors.Is(err, errRuntimeNotReady) {
+		writeBridgeLog("client", "READ_FAILED scope=%s err=%v", scope, err)
+		return pets, inv, unchanged, err
 	}
-	return readRuntimePetsWithScope(scope)
+	running, runErr := gameRunning()
+	if runErr == nil && !running {
+		finalErr := fmt.Errorf("%w：未检测到运行中的《蓝色星原：旅谣》", errRuntimeNotReady)
+		writeBridgeLog("client", "READ_WAITING scope=%s game_running=false raw_err=%v", scope, err)
+		return nil, nil, false, finalErr
+	}
+	writeBridgeLog("client", "READ_WAITING scope=%s game_running=%t run_err=%v err=%v", scope, running, runErr, err)
+	return nil, nil, false, err
 }

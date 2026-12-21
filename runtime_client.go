@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -35,7 +36,7 @@ func readRuntimePetsWithScope(scope string) (json.RawMessage, json.RawMessage, b
 	}
 	file, err := os.Open(config)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, false, errRuntimeNotReady
+		return nil, nil, false, fmt.Errorf("%w：同步桥尚未启动", errRuntimeNotReady)
 	}
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("打开同步组件配置失败：%w", err)
@@ -95,7 +96,8 @@ func requestRuntimePetsWithScope(endpoint runtimeEndpoint, scope string) (json.R
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, nil, false, errors.New("本次同步已超时")
 		}
-		return nil, nil, false, errRuntimeNotReady
+		writeBridgeLog("client", "BRIDGE_HTTP_ERROR port=%d scope=%s err=%v", endpoint.Port, scope, err)
+		return nil, nil, false, fmt.Errorf("%w：本地同步桥无响应", errRuntimeNotReady)
 	}
 	defer reply.Body.Close()
 	if reply.StatusCode != http.StatusOK {
@@ -113,6 +115,9 @@ func requestRuntimePetsWithScope(endpoint runtimeEndpoint, scope string) (json.R
 		return nil, nil, false, errors.New("同步结果格式或协议版本不兼容")
 	}
 	if packet.State == "waiting_runtime" {
+		if detail := waitingRuntimeDetail(packet.Error); detail != "" {
+			return nil, nil, false, fmt.Errorf("%w：%s", errRuntimeNotReady, detail)
+		}
 		return nil, nil, false, errRuntimeNotReady
 	}
 	if packet.Error != "" {
@@ -141,4 +146,17 @@ func requestRuntimePetsWithScope(endpoint runtimeEndpoint, scope string) (json.R
 		}
 	}
 	return packet.PetsExport, nil, false, nil
+}
+
+func waitingRuntimeDetail(raw string) string {
+	msg := strings.TrimSpace(raw)
+	prefix := errRuntimeNotReady.Error()
+	if msg == "" || msg == prefix {
+		return ""
+	}
+	if strings.HasPrefix(msg, prefix) {
+		msg = strings.TrimSpace(msg[len(prefix):])
+		msg = strings.TrimLeft(msg, "：: ")
+	}
+	return msg
 }

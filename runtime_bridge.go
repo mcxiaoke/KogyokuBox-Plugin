@@ -68,15 +68,27 @@ func (b *runtimeBridge) read(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	if b.pending != nil {
 		b.mu.Unlock()
+		writeBridgeLog("bridge", "READ_REJECTED scope=%s reason=busy active_id=%d", command.Scope, b.pending.id)
 		writeRuntimeReply(w, response{ProtocolVersion: protocolVersion, Error: "正在同步奇波数据"})
 		return
 	}
-	if time.Since(b.lastCollectorContact) > 3*time.Second {
+	if b.lastCollectorContact.IsZero() {
 		b.mu.Unlock()
+		writeBridgeLog("bridge", "READ_REJECTED scope=%s reason=collector_never_connected", command.Scope)
 		writeRuntimeReply(w, response{
 			ProtocolVersion: protocolVersion,
 			State:           "waiting_runtime",
-			Error:           errRuntimeNotReady.Error(),
+			Error:           errRuntimeNotReady.Error() + "：游戏侧尚未连入同步桥",
+		})
+		return
+	}
+	if gap := time.Since(b.lastCollectorContact); gap > 3*time.Second {
+		b.mu.Unlock()
+		writeBridgeLog("bridge", "READ_REJECTED scope=%s reason=collector_heartbeat_lost gap=%s", command.Scope, gap.Round(time.Millisecond))
+		writeRuntimeReply(w, response{
+			ProtocolVersion: protocolVersion,
+			State:           "waiting_runtime",
+			Error:           errRuntimeNotReady.Error() + "：游戏侧同步心跳中断",
 		})
 		return
 	}
@@ -110,24 +122,41 @@ func (b *runtimeBridge) read(w http.ResponseWriter, r *http.Request) {
 	defer timer.Stop()
 	select {
 	case result := <-task.result:
+		if result.Error != "" {
+			writeBridgeLog("bridge", "READ_RESULT_ERROR id=%d scope=%s err=%s", task.id, command.Scope, result.Error)
+		}
 		writeRuntimeReply(w, result)
 	case <-timer.C:
+		writeBridgeLog("bridge", "READ_TIMEOUT id=%d scope=%s claimed=%t timeout=%s", task.id, command.Scope, task.claimed, timeout)
 		writeRuntimeReply(w, response{ProtocolVersion: protocolVersion, Error: "游戏同步组件未在限定时间内返回快照"})
 	case <-r.Context().Done():
+		writeBridgeLog("bridge", "READ_CANCELED id=%d scope=%s", task.id, command.Scope)
 	}
 }
 
 func (b *runtimeBridge) claim(w http.ResponseWriter) {
+	now := time.Now()
 	b.mu.Lock()
-	b.lastCollectorContact = time.Now()
+	prev := b.lastCollectorContact
+	b.lastCollectorContact = now
 	task := b.pending
 	if task == nil || task.claimed {
 		b.mu.Unlock()
+		if prev.IsZero() {
+			writeBridgeLog("bridge", "COLLECTOR_CONNECTED")
+		} else if gap := now.Sub(prev); gap > 3*time.Second {
+			writeBridgeLog("bridge", "COLLECTOR_RECONNECTED gap=%s", gap.Round(time.Millisecond))
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	task.claimed = true
 	b.mu.Unlock()
+	if prev.IsZero() {
+		writeBridgeLog("bridge", "COLLECTOR_CONNECTED")
+	} else if gap := now.Sub(prev); gap > 3*time.Second {
+		writeBridgeLog("bridge", "COLLECTOR_RECONNECTED gap=%s", gap.Round(time.Millisecond))
+	}
 	writeRuntimeReply(w, struct {
 		ID uint64 `json:"id"`
 	}{task.id})
@@ -204,6 +233,7 @@ func runRuntimeBridge(ctx context.Context) error {
 	if err := info.Close(); err != nil {
 		return err
 	}
+	writeBridgeLog("bridge", "BRIDGE_STARTED port=%d config=%s", endpoint.Port, path)
 	server := &http.Server{
 		Handler:           &runtimeBridge{token: endpoint.Token},
 		ReadHeaderTimeout: 3 * time.Second,
@@ -214,7 +244,9 @@ func runRuntimeBridge(ctx context.Context) error {
 	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
 	defer stop()
 	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		writeBridgeLog("bridge", "BRIDGE_EXIT_ERROR port=%d err=%v", endpoint.Port, err)
 		return fmt.Errorf("同步桥接退出：%w", err)
 	}
+	writeBridgeLog("bridge", "BRIDGE_STOPPED port=%d", endpoint.Port)
 	return nil
 }

@@ -176,5 +176,12 @@ return function(run, session)
     finish(nil, "同步失败：" .. reason)
   end
 
+  function collector.cancel(reason)
+    if not done then return false end
+    pcall(run, cleanup)
+    finish(nil, reason or "同步模组已停用")
+    return true
+  end
+
   return collector
 end

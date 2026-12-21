@@ -10,7 +10,7 @@ return function(run, session, take, publish)
     pcall(publish, id, payload, failure)
   end
 
-  return function()
+  local function tick()
     if active then
       collector.tick()
       return
@@ -37,4 +37,11 @@ return function(run, session, take, publish)
     end
     active = true
   end
+
+  local function cancel(reason)
+    if not active then return false end
+    return collector.cancel(reason)
+  end
+
+  return tick, cancel
 end

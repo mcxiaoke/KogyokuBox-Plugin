@@ -8,12 +8,29 @@ import (
 	"unsafe"
 )
 
+func isGameProcessName(name string) bool {
+	return strings.EqualFold(name, "AzurPromilia.exe") || strings.EqualFold(name, gameExecutableJP)
+}
+
 func gameRunning() (bool, error) {
-	_, err := findGameExecutable()
-	if errors.Is(err, errGameNotRunning) {
-		return false, nil
+	snapshot, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false, fmt.Errorf("无法检查游戏是否运行：%w", err)
 	}
-	return err == nil, err
+	defer syscall.CloseHandle(snapshot)
+
+	var process syscall.ProcessEntry32
+	process.Size = uint32(unsafe.Sizeof(process))
+	for err = syscall.Process32First(snapshot, &process); err == nil; err = syscall.Process32Next(snapshot, &process) {
+		name := syscall.UTF16ToString(process.ExeFile[:])
+		if isGameProcessName(name) {
+			return true, nil
+		}
+	}
+	if !errors.Is(err, syscall.ERROR_NO_MORE_FILES) {
+		return false, fmt.Errorf("无法检查游戏是否运行：%w", err)
+	}
+	return false, nil
 }
 
 var errGameNotRunning = errors.New("未检测到运行中的《蓝色星原：旅谣》")
@@ -32,7 +49,7 @@ func findGameExecutable() (string, error) {
 	process.Size = uint32(unsafe.Sizeof(process))
 	for err = syscall.Process32First(snapshot, &process); err == nil; err = syscall.Process32Next(snapshot, &process) {
 		name := syscall.UTF16ToString(process.ExeFile[:])
-		if !strings.EqualFold(name, "AzurPromilia.exe") && !strings.EqualFold(name, gameExecutableJP) {
+		if !isGameProcessName(name) {
 			continue
 		}
 		if path := processImagePath(process.ProcessID); path != "" {

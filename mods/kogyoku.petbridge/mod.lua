@@ -1,6 +1,6 @@
 local new_dispatch = require("dispatch")
 local mod = { manages_status = true }
-local tick
+local tick, cancel_active
 
 -- The module only executes its own collection stages through the existing Lua API.
 -- 长阶段源码首次经 DoString 编译并缓存在游戏 Lua 的 package.loaded["__kogyoku_stage_fns"]，
@@ -55,7 +55,7 @@ function mod.on_start(ctx)
     return
   end
   local run = stage_runner(ctx.game)
-  tick = new_dispatch(run, function()
+  tick, cancel_active = new_dispatch(run, function()
     if not ctx.world_ready() then return nil end
     local ok, value = pcall(run, identity)
     if ok and type(value) == "string" and value ~= "" then return value end
@@ -100,7 +100,11 @@ function mod.on_tick()
 end
 
 function mod.on_stop()
+  if cancel_active then
+    pcall(cancel_active, "数据同步模组已停用")
+  end
   tick = nil
+  cancel_active = nil
   world_ready_fn = nil
   report_fn = nil
   world_ready_since = nil

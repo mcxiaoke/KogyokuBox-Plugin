@@ -28,7 +28,7 @@ func TestRuntimeBridgeTransfersOneSnapshot(t *testing.T) {
 	waiting := callBridge(t, bridge, "/v1/pets", token, command)
 	var waitingReply response
 	if waiting.Code != http.StatusOK || json.Unmarshal(waiting.Body.Bytes(), &waitingReply) != nil ||
-		waitingReply.State != "waiting_runtime" {
+		waitingReply.State != "waiting_runtime" || !strings.Contains(waitingReply.Error, "游戏侧尚未连入同步桥") {
 		t.Fatalf("bridge without collector returned %d %s", waiting.Code, waiting.Body)
 	}
 	if status := callBridge(t, bridge, "/v1/collector/next", token, "").Code; status != http.StatusNoContent {
