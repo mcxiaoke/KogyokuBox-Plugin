@@ -33,7 +33,6 @@ local function new_env(opts)
     point_name = "",
     selected_points = "",
     hotkey_tracked_vk = "123",
-    hotkey_map_vk = "121",
     hotkey_special_vk = "122",
     hotkey_selected_vk = "0",
     close_map = "true",
@@ -59,6 +58,12 @@ local function new_env(opts)
     if expr == "tp_cancel()" then state.canceled = true; state.ticks_left = 0; return "ok" end
     if expr == "lock_owner()" then return state.lock_owner end
     if expr == "cross_cancel()" then state.cross_canceled = true; return "ok" end
+    local req_map = expr:match("^request_transfer%((%d+)%)$")
+    if req_map then
+      state.cross_requests = state.cross_requests or {}
+      state.cross_requests[#state.cross_requests + 1] = tonumber(req_map)
+      return state.request_transfer_result or "ok|10001|unlock_node|ok3"
+    end
     local task_id, expect = expr:match("^cross_start%((%d+),(%d+)%)$")
     if task_id then
       state.cross_calls = state.cross_calls or {}
@@ -163,7 +168,7 @@ local function new_env(opts)
       if method == "get_Current" and type(obj) == "table" and obj.get_Current then return obj:get_Current() end
       if method == "DoString" then
         local code = tostring(arg1 or "")
-        if code:find('M and M._ver == 1', 1, true) then
+        if code:find('M and M._ver == 2', 1, true) then
           return { state.helper_loaded and "1" or "0" }
         end
         if code:find('package.loaded["__kogyoku_teleport"] = M', 1, true) then
@@ -392,28 +397,51 @@ set11.revision = "o1"
 tick(ctx11, 1)
 check("其他地图点位拒绝传送", #st11.tp_calls == 0 and contains(st11.reported, "点位属于另一张地图"))
 
--- 11. 大地图光标传送与关闭地图
-local ctx12, st12, set12 = new_env({ map_cursor = "ok|120.5|-80.25|200", settings = { hold_ticks = 1 } })
+-- 11. F10 大地图光标热键已移除，仅保留大地图 Alt+左键
+local ctx12, st12 = new_env({ map_cursor = "ok|120.5|-80.25|200" })
 mod.on_start(ctx12)
 tick(ctx12, 1)
 press(ctx12, st12, 121)
-check("大地图光标传送调用 map 模式", #st12.tp_calls == 1 and st12.tp_calls[1].mode == "map"
-  and math.abs(st12.tp_calls[1].x - 120.5) < 0.01 and math.abs(st12.tp_calls[1].z + 80.25) < 0.01)
-check("传送后关闭大地图", st12.closed_map == true)
-tick(ctx12, 1)
-check("大地图传送完成提示", contains(st12.reported, "已传送至地图光标"))
+check("F10 热键不再触发大地图传送", #st12.tp_calls == 0)
 
 local ctx13, st13 = new_env({ map_cursor = "err:no_map" })
 mod.on_start(ctx13)
 tick(ctx13, 1)
-press(ctx13, st13, 121)
-check("未打开大地图时给出提示", #st13.tp_calls == 0 and contains(st13.reported, "请先打开游戏大地图"))
+st13.keys[0x12] = true
+st13.keys[0x01] = true
+tick(ctx13, 1)
+st13.keys[0x01] = false
+st13.keys[0x12] = false
+tick(ctx13, 1)
+check("未打开大地图时 Alt+左键不传送", #st13.tp_calls == 0)
 
-local ctx14, st14 = new_env({ map_cursor = "err:map_mismatch|100|200" })
+local ctx14, st14 = new_env({ map_cursor = "mismatch|-80.5|120.25|100", settings = { map_click_cross = "false" } })
 mod.on_start(ctx14)
 tick(ctx14, 1)
-press(ctx14, st14, 121)
-check("大地图不是当前地图时拒绝", #st14.tp_calls == 0 and contains(st14.reported, "大地图显示的不是当前地图"))
+st14.keys[0x12] = true
+st14.keys[0x01] = true
+tick(ctx14, 1)
+st14.keys[0x01] = false
+st14.keys[0x12] = false
+tick(ctx14, 1)
+check("关闭跨世界地图点击时拒绝", #st14.tp_calls == 0 and contains(st14.reported, "大地图显示的不是当前地图"))
+
+local ctx14b, st14b = new_env({ map_cursor = "mismatch|-80.5|120.25|100" })
+mod.on_start(ctx14b)
+tick(ctx14b, 1)
+st14b.keys[0x12] = true
+st14b.keys[0x01] = true
+tick(ctx14b, 1)
+st14b.keys[0x01] = false
+st14b.keys[0x12] = false
+check("跨世界地图点击先占用共享锁", st14b.lock_owner == "kogyoku.teleport" and st14b.closed_map == true)
+tick(ctx14b, 4)
+check("跨世界地图点击调用原生跨图", st14b.cross_requests and #st14b.cross_requests == 1 and st14b.cross_requests[1] == 100)
+st14b.world = { wid = 100, loading = false, valid = true, x = 10, y = 50, z = 20, map_name = "新芽山谷" }
+tick(ctx14b, 20)
+check("跨世界到达后执行目标世界内点击传送", #st14b.tp_calls == 1
+  and st14b.tp_calls[1].mode == "map" and st14b.tp_calls[1].x == -80.5
+  and st14b.tp_calls[1].z == 120.25 and st14b.tp_calls[1].y == 50)
 
 -- 12. F11 传送到最近特殊奇波
 local ctx15, st15 = new_env({ special = { oid = 500123, st = 4, x = 120.5, y = 45.0, z = -80.25 } })
@@ -432,6 +460,34 @@ mod.on_start(ctx15b)
 tick(ctx15b, 1)
 press(ctx15b, st15b, 122)
 check("没有特殊奇波时不传送并提示", #st15b.tp_calls == 0 and contains(st15b.reported, "当前地图没有发现特殊奇波"))
+
+-- 12b. Alt+左键 大地图点击传送
+local ctx15c, st15c = new_env({ map_cursor = "ok|120.5|-80.25|200" })
+mod.on_start(ctx15c)
+tick(ctx15c, 1)
+st15c.keys[0x01] = true
+tick(ctx15c, 1)
+st15c.keys[0x01] = false
+tick(ctx15c, 1)
+check("仅左键不触发大地图点击传送", #st15c.tp_calls == 0)
+st15c.keys[0x10] = true
+st15c.keys[0x01] = true
+tick(ctx15c, 1)
+st15c.keys[0x01] = false
+st15c.keys[0x10] = false
+tick(ctx15c, 1)
+check("Shift+左键不触发大地图点击传送", #st15c.tp_calls == 0)
+st15c.keys[0x12] = true
+st15c.keys[0x01] = true
+tick(ctx15c, 1)
+st15c.keys[0x01] = false
+st15c.keys[0x12] = false
+tick(ctx15c, 1)
+check("Alt+左键 大地图点击传送", #st15c.tp_calls == 1
+  and st15c.tp_calls[1].x == 120.5 and st15c.tp_calls[1].z == -80.25
+  and st15c.tp_calls[1].mode == "map")
+check("Alt+左键 传送后关闭大地图", st15c.closed_map == true)
+check("Alt+左键 传送完成提示", contains(st15c.reported, "已传送至地图点击"))
 
 -- 14. 跨世界追踪任务：其他地图的任务目标先走原生任务跳转，到达后地图内传送
 local CROSS_RAW = "tracking|101|251|0|206001|0|129.68|2.15|110.48|跨图任务|206001|task"

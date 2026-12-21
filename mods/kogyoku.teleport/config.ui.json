@@ -1,7 +1,7 @@
 {
     "schema":  1,
     "title":  "追踪传送",
-    "description":  "按 F12 传送到游戏当前追踪目标，F11 传送到最近特殊奇波；也支持输入坐标、大地图光标与自定义点位（仅当前地图）。",
+    "description":  "按 F12 传送到游戏当前追踪目标，F11 传送到最近特殊奇波；在大地图按住 Alt 点击左键可传送到点击位置，也支持输入坐标与自定义点位（仅当前地图）。",
     "fields":  [
                    {
                        "key":  "point_name",
@@ -29,19 +29,6 @@
                        "label":  "传送到当前追踪目标",
                        "default":  {
                                        "key":  27,
-                                       "control":  false,
-                                       "alt":  false,
-                                       "shift":  false
-                                   },
-                       "advanced":  true
-                   },
-                   {
-                       "key":  "hotkey_map",
-                       "type":  "hotkey",
-                       "group":  "快捷键",
-                       "label":  "传送到大地图光标",
-                       "default":  {
-                                       "key":  25,
                                        "control":  false,
                                        "alt":  false,
                                        "shift":  false
@@ -79,6 +66,22 @@
                        "type":  "checkbox",
                        "group":  "大地图与落点",
                        "label":  "传送后关闭大地图",
+                       "default":  true
+                   },
+                   {
+                       "key":  "alt_click_map",
+                       "type":  "checkbox",
+                       "group":  "大地图与落点",
+                       "label":  "大地图 Alt+左键 传送",
+                       "description":  "在大地图按住 Alt 点击左键，自动检测地面高度后传送到点击位置（仅当前地图）",
+                       "default":  true
+                   },
+                   {
+                       "key":  "map_click_cross",
+                       "type":  "checkbox",
+                       "group":  "大地图与落点",
+                       "label":  "允许大地图 Alt+左键跨世界传送",
+                       "description":  "点击其他大世界地图时，先通过游戏原生跨图进入目标地图主城传送点，再在目标世界内传送到点击位置",
                        "default":  true
                    },
                    {

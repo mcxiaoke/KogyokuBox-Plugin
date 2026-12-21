@@ -1,5 +1,5 @@
 -- kogyoku.teleport / 追踪传送
--- F12 传送到游戏当前追踪目标；支持手动坐标、大地图光标与自定义点位（仅当前地图）。
+-- F12 传送到游戏当前追踪目标，F11 传送到最近特殊奇波；支持手动坐标、大地图 Alt+左键点击传送与自定义点位（仅当前地图）。
 
 local BRIDGE_SRC = require("game_bridge")
 local json = require("json")
@@ -29,7 +29,8 @@ local tracked_next = 0
 local opts = nil
 local opts_next = 0
 local last_revision = ""
-local last_key = { tracked = false, map = false, special = false, selected = false }
+local last_key = { tracked = false, special = false, selected = false }
+local last_left_down = false
 local last_report = ""
 local report_clock = -1
 local last_result = nil
@@ -66,7 +67,7 @@ end
 
 local function ensure_bridge(g)
   if helper_ready then
-    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_teleport"]; return (M and M._ver == 1) and "1" or "0"')
+    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_teleport"]; return (M and M._ver == 2) and "1" or "0"')
     if chk == "1" then return true end
     helper_ready = false
   end
@@ -181,7 +182,6 @@ end
 local function load_opts(ctx)
   return {
     tracked = read_hotkey(ctx, "hotkey_tracked", 123),
-    map = read_hotkey(ctx, "hotkey_map", 121),
     special = read_hotkey(ctx, "hotkey_special", 122),
     selected = read_hotkey(ctx, "hotkey_selected", 0),
   }
@@ -689,6 +689,26 @@ local function drive_active(ctx, g)
     return
   end
 
+  if tele.phase == "map_cross_start" then
+    if clock < (tele.cross_start_at or clock) then return end
+    local res = call_bridge(g, string.format("request_transfer(%d)", tonumber(tele.target_scene) or 0))
+    log(ctx, "跨世界地图传送 request_transfer: " .. tostring(res))
+    local f = split_fields(res)
+    if f[1] ~= "ok" then
+      lock_release(g)
+      local detail = tostring(f[2] or f[1] or "未知错误")
+      clear_tele()
+      set_result("无法跨世界前往目标地图：" .. detail, RESULT_SECONDS + 3)
+      return
+    end
+    tele.phase = "cross_arrive"
+    tele.arrived_wid = tonumber(tele.target_scene) or 0
+    tele.arrive_started = clock
+    tele.readable_since = nil
+    tele.note = "正在跨世界前往地图 " .. tostring(tele.target_scene) .. "…"
+    return
+  end
+
   if tele.phase == "cross_map" then
     if clock >= (tele.confirm_next or 0) and call_bridge(g, "tip_present()") == "1" then
       tele.confirm_next = clock + 0.5
@@ -761,10 +781,15 @@ local function drive_active(ctx, g)
       elseif clock - tele.readable_since >= CROSS_SETTLE_SECONDS then
         local label = tele.label
         local coords = tele.coords
-        local scene = tele.target_scene
-        log(ctx, string.format("跨世界落点: 地图=%d 目标=(%.2f,%.2f,%.2f) 开始地图内传送", world.wid, coords.x, coords.y, coords.z))
+        local is_map_click = tele.kind == "map_click"
+        local kind = is_map_click and "map_click" or "tracked"
+        local mode = is_map_click and "map" or "ground"
+        local target_y = coords.y
+        if is_map_click then target_y = world.y end
+        log(ctx, string.format("跨世界落点: 地图=%d 目标=(%.2f,%.2f,%.2f) 开始地图内传送 kind=%s mode=%s",
+          world.wid, coords.x, target_y, coords.z, kind, mode))
         clear_tele()
-        local started, berr = begin_tp(ctx, g, "tracked", coords.x, coords.y, coords.z, label, "ground")
+        local started, berr = begin_tp(ctx, g, kind, coords.x, target_y, coords.z, label, mode)
         if not started then
           lock_release(g)
           clear_tele()
@@ -772,7 +797,7 @@ local function drive_active(ctx, g)
         end
         return
       end
-    elseif clock - (tele.arrive_started or clock) > 20.0 then
+    elseif clock - (tele.arrive_started or clock) > ((tele.kind == "map_click") and 35.0 or 20.0) then
       call_bridge(g, "cross_cancel()")
       lock_release(g)
       clear_tele()
@@ -867,19 +892,49 @@ local function handle_action(ctx, g, action)
   end
 end
 
-local function start_map_teleport(ctx, g)
+local function begin_map_cross(ctx, g, wx, wz, mid, label)
   local ok, err = ensure_can_start(ctx, g)
   if not ok then set_result(err); return end
-  local f = split_fields(call_bridge(g, "map_cursor()"))
+  local owner = lock_owner(g)
+  if owner ~= "" and owner ~= OWNER_ID then
+    set_result("其他模组正在传送")
+    return
+  end
+  local acq = call_bridge(g, string.format("lock_acquire(%q)", OWNER_ID))
+  if acq ~= "ok" then
+    set_result("无法占用传送控制权")
+    return
+  end
+  clear_tele()
+  tele.active = true
+  tele.phase = "map_cross_start"
+  tele.kind = "map_click"
+  tele.label = label
+  tele.coords = { x = wx, y = 0, z = wz }
+  tele.target_scene = mid
+  tele.cross_started = clock
+  tele.cross_start_at = clock + 0.25
+  tele.note = string.format("正在跨世界前往地图 %d…", mid)
+  if cfg_bool(ctx, "close_map", true) then
+    call_bridge(g, "close_map()")
+  end
+  log(ctx, string.format("开始跨世界地图点击传送: 目标地图=%d 点击=(%.2f, %.2f) 当前地图=%d",
+    mid, wx, wz, world.wid))
+end
+
+local function start_map_teleport(ctx, g, raw)
+  local ok, err = ensure_can_start(ctx, g)
+  if not ok then set_result(err); return end
+  local f = split_fields(raw or call_bridge(g, "map_cursor()"))
   local status = f[1] or ""
   if status ~= "ok" then
-    local text = "无法读取大地图光标"
+    local text = "无法读取大地图点击位置"
     if status == "err:no_map" then
       text = "请先打开游戏大地图"
     elseif status == "err:map_mismatch" then
       text = "大地图显示的不是当前地图"
     elseif status == "err:mouse" or status == "err:map_point" then
-      text = "无法读取大地图光标位置"
+      text = "无法读取大地图点击位置"
     end
     set_result(text)
     return
@@ -888,17 +943,22 @@ local function start_map_teleport(ctx, g)
   local wz = tonumber(f[3])
   local mid = tonumber(f[4]) or 0
   if not finite_num(wx) or not finite_num(wz) or math.abs(wx) > 1e6 or math.abs(wz) > 1e6 then
-    set_result("大地图光标坐标无效")
+    set_result("大地图点击坐标无效")
     return
   end
+  local label = string.format("地图点击 (%.0f, %.0f)", wx, wz)
   if mid ~= world.wid then
-    set_result("大地图显示的不是当前地图")
+    if not cfg_bool(ctx, "map_click_cross", true) then
+      set_result("大地图显示的不是当前地图")
+      return
+    end
+    local mname = mid > 0 and ("地图 " .. tostring(mid)) or "未知地图"
+    begin_map_cross(ctx, g, wx, wz, mid, label .. " · " .. mname)
     return
   end
   local search_h = cfg_num(ctx, "ground_search_height", 200, 10, 1000)
   local wait_sec = cfg_num(ctx, "ground_wait_sec", 8, 1, 15)
-  local label = string.format("地图光标 (%.0f, %.0f)", wx, wz)
-  local started, berr = begin_tp(ctx, g, "map", wx, world.y, wz, label, "map",
+  local started, berr = begin_tp(ctx, g, "map_click", wx, world.y, wz, label, "map",
     { search_h = search_h, wait = wait_sec })
   if not started then
     set_result(berr or "传送失败")
@@ -906,6 +966,32 @@ local function start_map_teleport(ctx, g)
   end
   if tele.active and cfg_bool(ctx, "close_map", true) then
     call_bridge(g, "close_map()")
+  end
+end
+
+local function handle_map_click(ctx, g)
+  if call_bridge(g, "focused()") ~= "1" then return end
+  if not ctx.world_ready() then return end
+  local raw = call_bridge(g, "map_cursor()")
+  local f = split_fields(raw)
+  local status = f[1] or ""
+  if status == "ok" then
+    start_map_teleport(ctx, g, raw)
+    return
+  end
+  -- 大地图切到别的世界时返回 mismatch|wx|wz|scene，同样可以走跨世界点击传送。
+  if status == "mismatch" then
+    local mid = tonumber(f[4]) or 0
+    if mid <= 0 then return end
+    if not cfg_bool(ctx, "map_click_cross", true) then
+      set_result("大地图显示的不是当前地图")
+      return
+    end
+    local wx, wz = tonumber(f[2]), tonumber(f[3])
+    if not finite_num(wx) or not finite_num(wz) then return end
+    local label = string.format("地图点击 (%.0f, %.0f)", wx, wz)
+    local norm = string.format("ok|%.3f|%.3f|%d", wx, wz, mid)
+    start_map_teleport(ctx, g, norm)
   end
 end
 
@@ -1081,15 +1167,11 @@ local function start_special_teleport(ctx, g)
 end
 
 local function handle_hotkeys(ctx, g, edges)
-  if not (edges.tracked or edges.map or edges.special or edges.selected) then return end
+  if not (edges.tracked or edges.special or edges.selected) then return end
   if call_bridge(g, "focused()") ~= "1" then return end
   if not ctx.world_ready() then return end
   if edges.tracked then
     start_tracked(ctx, g)
-    return
-  end
-  if edges.map then
-    start_map_teleport(ctx, g)
     return
   end
   if edges.special then
@@ -1170,7 +1252,8 @@ function mod.on_start(ctx)
   opts = load_opts(ctx)
   opts_next = 0
   last_revision = tostring(ctx.setting("revision", "") or "")
-  last_key = { tracked = false, map = false, special = false, selected = false }
+  last_key = { tracked = false, special = false, selected = false }
+  last_left_down = false
   last_report = ""
   report_clock = -1
   last_result = nil
@@ -1208,6 +1291,12 @@ function mod.on_tick(ctx, dt)
     edges[name] = down and not last_key[name]
     last_key[name] = down
   end
+
+  -- 鼠标左键按下沿（Alt+左键大地图传送）
+  local can_key = type(ctx.key_down) == "function"
+  local left_now = can_key and ctx.key_down(0x01) == true
+  local left_edge = left_now and not last_left_down
+  last_left_down = left_now
 
   if tele.active then
     drive_active(ctx, g)
@@ -1257,6 +1346,12 @@ function mod.on_tick(ctx, dt)
     handle_hotkeys(ctx, g, edges)
   end
 
+  if not tele.active and left_edge and cfg_bool(ctx, "alt_click_map", true)
+    and can_key and ctx.key_down(0x12) == true
+    and ctx.key_down(0x11) ~= true and ctx.key_down(0x10) ~= true then
+    handle_map_click(ctx, g)
+  end
+
   if not tele.active then
     update_tracked_preview(ctx, g)
   end
@@ -1274,7 +1369,8 @@ function mod.on_stop(ctx)
   helper_ready = false
   lua_mgr = nil
   catalog_map = nil
-  last_key = { tracked = false, map = false, special = false, selected = false }
+  last_key = { tracked = false, special = false, selected = false }
+  last_left_down = false
   return true
 end
 

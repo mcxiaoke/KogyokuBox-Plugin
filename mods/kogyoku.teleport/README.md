@@ -1,13 +1,13 @@
 # 追踪传送 `kogyoku.teleport`
 
-按 `F12` 传送到游戏当前追踪目标，按 `F11` 传送到最近特殊奇波，也支持手动坐标、大地图光标与自定义点位（仅当前地图）。
+按 `F12` 传送到游戏当前追踪目标，按 `F11` 传送到最近特殊奇波，也支持手动坐标、大地图 Alt+左键点击传送与自定义点位（仅当前地图）。
 
 ## 功能
 
 - **追踪目标（默认 F12）**：读取 `MapStore.curTargetInfo`（当前追踪物）、任务追踪信息（`TaskStore` / `TaskManager` / `taskTraceInfos` 的触发点）或任务节点坐标；连续读取确认后传送
 - **跨世界传送**：追踪任务目标在另一张地图时，调用游戏原生任务跳转 `PageTask.OpenTaskJumpTarget`，等待大地图跳转页并触发 `TeleportAndTraceNodeLogic`；`pageCommonTip` 确认弹窗通过宿主反射适配器调用 `OnClick_Confirm` 自动确认；到达目标世界并稳定 1.5 秒后再用原生传送流程落到任务位置（`cross_map` 可关闭）
 - **手动坐标**：填写 X/Y/Z 后点击“传送到输入坐标”；`贴地传送` 关闭时按坐标直送
-- **大地图光标（默认 F10）**：打开游戏大地图后按热键，按鼠标所在位置换算世界坐标并传送到地面
+- **大地图 Alt+左键**：在大地图按住 Alt 点击左键即可传送到点击位置；落点采样从高空到地下全范围检测地面/水面并排除巨型谜题天花板碰撞体（`alt_click_map` 可关闭）。点击其他大世界地图时，可先通过游戏原生 `proxyCenter:RequestTransfer` 进入目标地图主城传送点，稳定后再在目标世界内执行点击传送（`map_click_cross` 可关闭）
 - **最近特殊奇波（默认 F11）**：扫描当前地图 `ServerMap.m_ObjectServerDatas` 中的异色/闪光/星彩特殊奇波，结合 HUD 实时坐标、出生点与静态坐标表定位，自动选择距离最近的一只并贴地传送
 - **自定义点位**：通过“保存当前位置为点位”按钮保存当前位置（名称留空自动命名“点位 N”）；点位清单按地图分组，可传送、更新、删除；同名同地图保存视为更新
 - **状态行**：显示待命时的地图与当前位置、当前追踪目标，以及传送中/成功/失败原因
@@ -22,8 +22,8 @@
 
 ## 配置
 
-见 `config.ui.json`：`x` / `y` / `z`、`snap_ground`、`point_name`、`selected_points`、`hotkey_tracked`、`hotkey_map`、`hotkey_special`、`hotkey_selected`、`close_map`、`ground_search_height`、`ground_wait_sec`。
+见 `config.ui.json`：`x` / `y` / `z`、`snap_ground`、`point_name`、`selected_points`、`hotkey_tracked`、`hotkey_special`、`hotkey_selected`、`close_map`、`alt_click_map`、`map_click_cross`、`ground_search_height`、`ground_wait_sec`。
 
 ## 测试
 
-`test.lua` 用假 LuaManager / 假 ctx 覆盖追踪目标传送、跨图/无目标/闪烁、共享锁互斥、手动坐标、点位增删改与持久化、大地图光标、F11 最近特殊奇波和停用清理。
+`test.lua` 用假 LuaManager / 假 ctx 覆盖追踪目标传送、跨图/无目标/闪烁、共享锁互斥、手动坐标、点位增删改与持久化、大地图 Alt+左键点击传送、F11 最近特殊奇波和停用清理。

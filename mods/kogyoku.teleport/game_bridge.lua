@@ -4,7 +4,7 @@
 
 return [[
 local M = {}
-M._ver = 1
+M._ver = 2
 
 local COLLISION_MASK = 2101249
 local LEDGER_SOURCE = 128
@@ -741,19 +741,27 @@ local function sample_ground(tx, ty, tz)
   return found_y
 end
 
-local function ground_mask()
-  if ground_mask_cache ~= nil then return ground_mask_cache end
-  local mask = 0
+local water_mask_cache = nil
+local function surface_masks()
+  if ground_mask_cache ~= nil then return ground_mask_cache, water_mask_cache end
+  local ground, water = 0, 0
   pcall(function()
-    for _, name in ipairs({ "Default", "Terrain", "Brush", "Home", "Water" }) do
+    for _, name in ipairs({ "Default", "Terrain", "Brush", "Home" }) do
       local layer = CS.UnityEngine.LayerMask.NameToLayer(name)
       if type(layer) == "number" and layer >= 0 then
-        mask = mask | (1 << layer)
+        ground = ground | (1 << layer)
       end
     end
+    local wl = CS.UnityEngine.LayerMask.NameToLayer("Water")
+    if type(wl) == "number" and wl >= 0 then water = 1 << wl end
   end)
-  ground_mask_cache = mask
-  return mask
+  ground_mask_cache, water_mask_cache = ground, water
+  return ground, water
+end
+
+local function ground_mask()
+  local ground, water = surface_masks()
+  return ground | water
 end
 
 local function broad_surface(tx, tz, ref_y, search_h)
@@ -807,6 +815,94 @@ local function broad_surface(tx, tz, ref_y, search_h)
     end
   end
   return below or above
+end
+
+-- 大地图点击落点：移植自大世界全能助手 map_teleport.find_surface。
+-- 从高空一直打到地下，排除 [Puzzle]/[GPO] 的巨大天花板碰撞体，并比较地面与水面高度。
+local function is_puzzle_ceiling(hit)
+  local ok, v = pcall(function()
+    local col = hit.collider
+    if col == nil or col.name ~= "Cube" then return false end
+    local tr = col.transform
+    local parent = tr and tr.parent
+    if parent == nil or parent.name ~= "[Puzzle]" then return false end
+    local group = parent.parent
+    if group == nil or group.name ~= "[GPO]" then return false end
+    local size = col.bounds and col.bounds.size
+    return size ~= nil and size.x >= 1000 and size.z >= 1000 and size.y <= 10
+  end)
+  return ok and v == true
+end
+
+local function raycast_hits(origin, down, dist, mask, collide)
+  local ok, hits = pcall(function()
+    local mode = collide and CS.UnityEngine.QueryTriggerInteraction.Collide
+      or CS.UnityEngine.QueryTriggerInteraction.Ignore
+    return CS.UnityEngine.Physics.RaycastAll(origin, down, dist, mask, mode)
+  end)
+  if not ok or hits == nil then return nil end
+  return hits
+end
+
+local function map_surface(tx, tz, est_y)
+  local ground, water = surface_masks()
+  local top = math.max(1000, (est_y or 0) + 500)
+  local dist = top + 1000
+  local origin = CS.UnityEngine.Vector3(tx, top, tz)
+  local down = CS.UnityEngine.Vector3(0, -1, 0)
+  local best_walk, best_any = nil, nil
+  if ground ~= 0 then
+    local hits = raycast_hits(origin, down, dist, ground, false)
+    if hits then
+      local count = 0
+      pcall(function() count = hits.Length end)
+      for i = 0, count - 1 do
+        local hit = nil
+        pcall(function() hit = hits[i] end)
+        if hit == nil then pcall(function() hit = hits:GetValue(i) end) end
+        if hit ~= nil then
+          local y, ny = nil, nil
+          pcall(function()
+            local pt, nm = hit.point, hit.normal
+            if pt then y = pt.y end
+            if nm then ny = nm.y end
+          end)
+          if type(y) == "number" and type(ny) == "number" and not is_puzzle_ceiling(hit) then
+            if ny >= 0.5 and (best_walk == nil or y > best_walk) then best_walk = y end
+            if best_any == nil or y > best_any then best_any = y end
+          end
+        end
+      end
+    end
+  end
+  local best_water = nil
+  if water ~= 0 then
+    local hits = raycast_hits(origin, down, dist, water, true)
+    if hits then
+      local count = 0
+      pcall(function() count = hits.Length end)
+      for i = 0, count - 1 do
+        local hit = nil
+        pcall(function() hit = hits[i] end)
+        if hit == nil then pcall(function() hit = hits:GetValue(i) end) end
+        if hit ~= nil then
+          local y = nil
+          pcall(function() local pt = hit.point; if pt then y = pt.y end end)
+          if type(y) == "number" and (best_water == nil or y > best_water) then best_water = y end
+        end
+      end
+    end
+  end
+  local ground_y = best_walk or best_any
+  if ground_y ~= nil and best_water ~= nil then
+    if best_water > ground_y then return best_water + 0.5 end
+    return ground_y + 0.35
+  elseif ground_y ~= nil then
+    return ground_y + 0.35
+  elseif best_water ~= nil then
+    return best_water + 0.5
+  end
+  return nil
 end
 
 local function call_any(cls, inst, name, ...)
@@ -904,17 +1000,19 @@ function M.tp_start(x, y, z, yaw, max_wait, mode, search_h)
     return "holding"
   end
 
-  -- ground/map：先原地探测目标地面；已加载就直接走原生传送，未加载则挂地形探针等待流式加载。
-  local gy = nil
+  -- ground：先原地探测目标地面；map：走大地图点击专用的全高度地面/水面采样。
+  -- 已加载就直接走原生传送，未加载则挂地形探针等待流式加载。
+  local gy, lift = nil, 0.35
   if mode == "ground" then
     gy = sample_ground(x, y, z)
     if gy == nil then gy = broad_surface(x, z, y, search_h) end
   else
-    gy = broad_surface(x, z, y, search_h)
+    gy = map_surface(x, z, y)
+    lift = 0
   end
   if gy ~= nil then
     tp = state
-    local ok, err = start_transfer_stage(state, gy + 0.35)
+    local ok, err = start_transfer_stage(state, gy + lift)
     if not ok then return err end
     return "holding"
   end
@@ -947,18 +1045,19 @@ function M.tp_tick()
       pcall(tp.probe.release)
       tp.probe = nil
     end
-    local gy = nil
+    local gy, lift = nil, 0.35
     if tp.mode == "ground" then
       gy = sample_ground(tp.tx, tp.ty, tp.tz)
       if gy == nil then gy = broad_surface(tp.tx, tp.tz, tp.ty, tp.search_h) end
     else
-      gy = broad_surface(tp.tx, tp.tz, tp.ty, tp.search_h)
+      gy = map_surface(tp.tx, tp.tz, tp.ty)
+      lift = 0
     end
     if gy == nil then
       tp = nil
       return "err:ground_not_loaded"
     end
-    local ok, err = start_transfer_stage(tp, gy + 0.35)
+    local ok, err = start_transfer_stage(tp, gy + lift)
     if not ok then return err end
     return "holding"
   end
@@ -1246,19 +1345,155 @@ function M.map_cursor()
   if not scale or scale <= 0 then return "err:no_map" end
   local wid = current_world_id()
   local scene = safe_num(enum_val(member_value(data, "sceneId")), 0)
-  if scene ~= wid then return "err:map_mismatch|" .. tostring(scene) .. "|" .. tostring(wid) end
   local sx, sy = mouse_position()
   if not sx or not sy then return "err:mouse" end
   local lx, ly = screen_to_local(layer, sx, sy)
   if not lx or not ly then return "err:map_point" end
   local wx, wz = local_to_world(data, lx, ly)
   if not wx or not wz then return "err:map_point" end
+  if scene ~= wid then
+    return string.format("mismatch|%.3f|%.3f|%d", wx, wz, scene)
+  end
   return string.format("ok|%.3f|%.3f|%d", wx, wz, wid)
 end
 
 function M.close_map()
   pcall(function() L_UI:close("pageBigMap") end)
   return "ok"
+end
+
+-- ---- 官方跨大世界地图传送（参考 kogyoku.world/cross_world.lua） ----
+-- 先通过 proxyCenter:RequestTransfer 进入目标地图的已解锁主城传送点，
+-- 到达目标世界后再由主流程执行地图内点击传送。
+function M.request_transfer(target_map)
+  target_map = safe_num(target_map, 0)
+  if target_map <= 0 then return "err:bad_map" end
+  if current_world_id() == target_map then return "ok|0|same|0" end
+  local village_waypoint = 2000001
+  local centers = { [100] = { 11, -44 }, [101] = { 600, 600 } }
+  local function find_birth_point(city_id)
+    local best_id, best_dist = 0, nil
+    pcall(function()
+      local aw = rawget(_G, "AzurWorld")
+      local mgr = aw and aw.MapMgr or nil
+      if mgr == nil then
+        local okm, mm = pcall(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.MapMgr end)
+        mgr = okm and mm or nil
+      end
+      if mgr == nil then return end
+      local store = nil
+      pcall(function() store = mgr.mapStore end)
+      pcall(function() if store == nil then store = member_value(mgr, "mapStore") end end)
+      local center = centers[city_id]
+      local lists = {}
+      pcall(function() lists[#lists + 1] = mgr:GetAllTransferNode(city_id, true) end)
+      pcall(function() lists[#lists + 1] = mgr:GetAllSubTransferNode(city_id, true) end)
+      for _, list in ipairs(lists) do
+        if list and type(list.Count) == "number" then
+          for i = 0, list.Count - 1 do
+            local n = list[i]
+            if n and n.sceneId == city_id and n.isUnLock then
+              local bid = math.floor(safe_num(n.birthPosId, 0))
+              local unlocked = bid > 0 and (not store or store:IsTransPointUnlock(bid))
+              local is_village = (city_id == 200 and n.filterMarkId == village_waypoint and bid > 0)
+              if is_village then
+                best_id, best_dist = bid, -1
+                return
+              elseif unlocked then
+                local d = 0
+                if center then
+                  local ok_p, pos = pcall(function() return n:GetNodePos() end)
+                  if ok_p and pos then
+                    d = (pos.x - center[1]) ^ 2 + (pos.z - center[2]) ^ 2
+                  end
+                end
+                if not best_dist or d < best_dist then best_id, best_dist = bid, d end
+              end
+            end
+          end
+        end
+      end
+    end)
+    if best_id > 0 then return best_id, "unlock_node" end
+
+    local ok_t, tbl = pcall(function() return CS.Azur.Gameplay.Table.TDWorldBorthposTable end)
+    if ok_t and tbl then
+      local ok1, f1, p1 = pcall(function() return tbl.QueryCityBirthPos(city_id) end)
+      if ok1 and f1 and safe_num(p1, 0) > 0 then return math.floor(safe_num(p1, 0)), "query1" end
+      local ok2, f2, p2 = pcall(function() return tbl.QueryCityBirthPos(city_id, 0) end)
+      if ok2 and f2 and safe_num(p2, 0) > 0 then return math.floor(safe_num(p2, 0)), "query2" end
+      local table_id = 0
+      pcall(function()
+        local inst = tbl.GetInstance and tbl.GetInstance(false)
+        local it = inst and inst.GetKeysEnumerator and inst:GetKeysEnumerator()
+        if not it then return end
+        while it:MoveNext() do
+          local id = math.floor(safe_num(it.Current, 0))
+          if id > 0 then
+            local row = tbl.GetData(id, false)
+            if row then
+              local cid = math.floor(safe_num(row.cityId, 0))
+              if cid == 0 then cid = math.floor(safe_num(row.sceneId, 0)) end
+              if cid == city_id then
+                local is_def = false
+                pcall(function() is_def = (safe_num(row.isDefault, 0) == 1) or (row.isDefault == true) end)
+                if is_def then table_id = id; break end
+                if table_id == 0 or id < table_id then table_id = id end
+              end
+            end
+          end
+        end
+        pcall(function() it:Dispose() end)
+      end)
+      if table_id > 0 then return table_id, "birth_table" end
+    end
+
+    local mark_id = 0
+    pcall(function()
+      local ft = CS.Azur.Gameplay.Table.TDWorldFilterMarkTable
+      local rows = ft and ft.GetListDataBySceneId and ft.GetListDataBySceneId(city_id)
+      if rows and type(rows.Count) == "number" then
+        for i = 0, rows.Count - 1 do
+          local row = rows[i]
+          if row then
+            local pid = math.floor(safe_num(row.param, 0))
+            if pid <= 0 then pid = math.floor(safe_num(row.borthPosId, 0)) end
+            if pid <= 0 then pid = math.floor(safe_num(row.pointId, 0)) end
+            if pid > 0 then mark_id = pid; break end
+          end
+        end
+      end
+    end)
+    if mark_id > 0 then return mark_id, "filter_mark" end
+    return 0, "none"
+  end
+
+  local proxy = nil
+  pcall(function() proxy = CS.Lens.Gameplay.Modules.Azur.AzurWorld.proxyCenter end)
+  if not proxy then return "err:no_proxy" end
+  local point, src = find_birth_point(target_map)
+  if point <= 0 then return "err:no_point|" .. tostring(src) end
+  local lt = nil
+  pcall(function()
+    local ET = CS.Azur.Gameplay.World.Proxy.ETranslateLoadingType
+    if ET then
+      local ok_c, v = pcall(function() return ET.__CastFrom(0) end)
+      if ok_c and v ~= nil then
+        lt = v
+      else
+        local ok_e, ve = pcall(function() return CS.System.Enum.ToObject(typeof(ET), 0) end)
+        lt = (ok_e and ve ~= nil) and ve or (ET.None or ET.Normal or ET.Default)
+      end
+    end
+  end)
+  if lt == nil then lt = 0 end
+  local ok8, err8 = pcall(function() proxy:RequestTransfer(target_map, point, lt, false, false, 0, 0, nil) end)
+  if ok8 then return string.format("ok|%d|%s|ok8", point, tostring(src)) end
+  local ok3, err3 = pcall(function() proxy:RequestTransfer(target_map, point, lt) end)
+  if ok3 then return string.format("ok|%d|%s|ok3", point, tostring(src)) end
+  local ok2, err2 = pcall(function() proxy:RequestTransfer(target_map, point) end)
+  if ok2 then return string.format("ok|%d|%s|ok2", point, tostring(src)) end
+  return "err:transfer|" .. tostring(err8) .. "|" .. tostring(err3) .. "|" .. tostring(err2)
 end
 
 -- ---- 点位状态文件读取（状态目录由宿主 write_state 写入） ----
