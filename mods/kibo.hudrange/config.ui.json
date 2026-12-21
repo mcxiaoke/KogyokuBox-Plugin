@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "title": "特殊奇波超视距雷达（安全防封优化版）",
-  "description": "默认采用「安全脉冲模式」：平时内存保持官方原版 1225（0 写入），进图自动扫 3 秒、按 V 键扫描 5 秒后立刻自动恢复；按 F9 可切换常驻显示。可选开启实体加载范围扩大（AOI），让远处奇波提前加载。",
+  "description": "默认采用「安全脉冲模式」：平时内存保持官方原版 1225（0 写入），进图自动扫 3 秒；按扫描快捷键（默认 V）扫描 5 秒后立刻自动恢复；按常驻快捷键（默认 F9）可切换常驻显示。可选开启实体加载范围扩大（AOI），让远处奇波提前加载。",
   "fields": [
     {
       "key": "range_m",
@@ -18,8 +18,8 @@
       "key": "pulse_sec",
       "type": "integer",
       "group": "雷达探测",
-      "label": "按 V 键单次扫描持续秒数",
-      "description": "按下 V 键后显示全图奇波图标的秒数，到时自动恢复官方原版数值 1225",
+      "label": "单次扫描持续秒数",
+      "description": "按下扫描快捷键后显示全图奇波图标的秒数，到时自动恢复官方原版数值 1225",
       "min": 2,
       "max": 30,
       "step": 1,
@@ -30,8 +30,24 @@
       "type": "checkbox",
       "group": "雷达探测",
       "label": "默认开启常驻显示（关闭则为安全脉冲模式）",
-      "description": "游戏中可随时按 F9 键在「安全脉冲模式」与「常驻显示模式」之间切换",
+      "description": "游戏中可随时按常驻快捷键在「安全脉冲模式」与「常驻显示模式」之间切换",
       "default": false
+    },
+    {
+      "key": "hotkey_scan",
+      "type": "hotkey",
+      "group": "快捷键",
+      "label": "扫描快捷键",
+      "description": "默认 V；按一下临时拉远雷达并按上方设定秒数扫描，到时自动还原。点击录制框后按下新按键或组合键即可修改。",
+      "default": { "key": 71, "control": false, "alt": false, "shift": false }
+    },
+    {
+      "key": "hotkey_pin",
+      "type": "hotkey",
+      "group": "快捷键",
+      "label": "常驻切换快捷键",
+      "description": "默认 F9；游戏中随时按下可切换「安全脉冲模式」与「常驻显示模式」。",
+      "default": { "key": 24, "control": false, "alt": false, "shift": false }
     },
     {
       "key": "aoi_enabled",

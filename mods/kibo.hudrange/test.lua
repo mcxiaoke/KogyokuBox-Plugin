@@ -172,6 +172,48 @@ check("再次开启 AOI", aoi7.scale == 3.5)
 mod.on_stop(ctx7)
 check("on_stop 还原 AOI 为 1.0", aoi7.scale == 1.0)
 
+-- 10. 自定义快捷键与修饰键（工具箱写入平台按键枚举，模组转换为 VK；默认仍是 V/F9）
+local ctx8, manager8, keys8, _, settings8 = new_ctx()
+settings8.hotkey_scan_vk = "23" -- 平台键 F8 -> VK 0x77
+settings8.hotkey_pin_vk = "75"  -- 平台键 Z -> VK 0x5A
+settings8.hotkey_pin_ctrl = "true"
+mod.on_start(ctx8)
+ticks(ctx8, 4.0)
+check("自定义快捷键前先结束进图扫描", manager8.outer == 1225)
+keys8[0x56] = true
+ticks(ctx8, 0.2)
+keys8[0x56] = false
+ticks(ctx8, 0.2)
+check("改键后旧 V 键不再触发扫描", manager8.outer == 1225)
+keys8[0x77] = true
+ticks(ctx8, 0.2)
+keys8[0x77] = false
+ticks(ctx8, 0.2)
+check("自定义扫描键 F8 触发拉远", manager8.outer == SQUARE)
+ticks(ctx8, 5.2)
+check("自定义扫描键 5 秒后还原", manager8.outer == 1225)
+keys8[0x5A] = true
+ticks(ctx8, 0.2)
+keys8[0x5A] = false
+ticks(ctx8, 0.4)
+check("缺少修饰键不触发常驻切换", manager8.outer == 1225)
+keys8[0x11] = true
+keys8[0x5A] = true
+ticks(ctx8, 0.2)
+keys8[0x5A] = false
+keys8[0x11] = false
+ticks(ctx8, 0.4)
+check("自定义 Ctrl+Z 切换为常驻", manager8.outer == SQUARE)
+check("状态提示展示自定义按键名", tostring(ctx8.last):find("Ctrl+Z", 1, true) ~= nil)
+keys8[0x11] = true
+keys8[0x5A] = true
+ticks(ctx8, 0.2)
+keys8[0x5A] = false
+keys8[0x11] = false
+ticks(ctx8, 0.4)
+check("再次按 Ctrl+Z 关闭常驻并还原", manager8.outer == 1225)
+mod.on_stop(ctx8)
+
 if failed > 0 then
   error(failed .. " 项失败")
 end

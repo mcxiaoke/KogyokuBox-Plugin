@@ -1,10 +1,11 @@
 -- 特殊奇波超视距雷达 · 安全脉冲版
--- 平时保持游戏原值（外圈 1225，即 35 米，零写入）；按 V 短暂拉远并自动还原，
--- 按 F9 在「安全脉冲」与「常驻」之间切换；离开世界或停用模组时立即还原。
+-- 平时保持游戏原值（外圈 1225，即 35 米，零写入）；按扫描快捷键短暂拉远并自动还原，
+-- 按常驻快捷键在「安全脉冲」与「常驻」之间切换；快捷键可在模组配置中自定义（默认 V / F9）；
+-- 离开世界或停用模组时立即还原。
 
 local mod = { manages_status = true }
 
-local KEY_SCAN, KEY_PIN = 0x56, 0x78 -- V / F9
+local DEFAULT_SCAN_VK, DEFAULT_PIN_VK = 0x56, 0x78 -- 默认 V / F9
 local BASE_OUTER, BASE_HUD = 1225, 100
 local AUTO_SCAN_SEC = 3.0
 local SAMPLE_GAP = 0.25
@@ -690,6 +691,108 @@ local function configured_pulse(ctx)
   return seconds
 end
 
+-- 小玉工具箱热键录制器保存的是 mygo 平台按键枚举（F1=16..F12=27、0=40..9=49、A=50..Z=75），
+-- 而 AzurLuaHost 的 key_down 使用 Windows 虚拟键码；这里做一次转换。
+local PLATFORM_KEY_TO_VK = {
+  [1] = 0x0D, [2] = 0x1B, [3] = 0x08, [4] = 0x09, [5] = 0x20,
+  [6] = 0x2E, [7] = 0x2D, [8] = 0x24, [9] = 0x23, [10] = 0x21, [11] = 0x22,
+  [12] = 0x25, [13] = 0x27, [14] = 0x26, [15] = 0x28,
+  [16] = 0x70, [17] = 0x71, [18] = 0x72, [19] = 0x73, [20] = 0x74, [21] = 0x75,
+  [22] = 0x76, [23] = 0x77, [24] = 0x78, [25] = 0x79, [26] = 0x7A, [27] = 0x7B,
+  [28] = 0xBD, [29] = 0xBB, [30] = 0xBC, [31] = 0xBE, [32] = 0xBF, [33] = 0xBA,
+  [34] = 0xDE, [35] = 0xDB, [36] = 0xDD, [37] = 0xDC, [38] = 0xC0, [39] = 0x5D,
+  [40] = 0x30, [41] = 0x31, [42] = 0x32, [43] = 0x33, [44] = 0x34,
+  [45] = 0x35, [46] = 0x36, [47] = 0x37, [48] = 0x38, [49] = 0x39,
+  [50] = 0x41, [51] = 0x42, [52] = 0x43, [53] = 0x44, [54] = 0x45, [55] = 0x46,
+  [56] = 0x47, [57] = 0x48, [58] = 0x49, [59] = 0x4A, [60] = 0x4B, [61] = 0x4C,
+  [62] = 0x4D, [63] = 0x4E, [64] = 0x4F, [65] = 0x50, [66] = 0x51, [67] = 0x52,
+  [68] = 0x53, [69] = 0x54, [70] = 0x55, [71] = 0x56, [72] = 0x57, [73] = 0x58,
+  [74] = 0x59, [75] = 0x5A,
+}
+
+local function cfg_bool(ctx, key, def)
+  local v = ctx.setting(key, def)
+  if type(v) == "boolean" then return v end
+  local s = tostring(v or ""):lower()
+  if s == "true" or s == "1" or s == "yes" then return true end
+  if s == "false" or s == "0" or s == "no" then return false end
+  return def == true
+end
+
+local function cfg_str(ctx, key, def)
+  local v = ctx.setting(key, def)
+  if v == nil then return def or "" end
+  return tostring(v)
+end
+
+local function parse_vk(raw)
+  local s = tostring(raw or ""):upper():gsub("%s+", "")
+  if s == "" or s == "NONE" or s == "UNBOUND" then return 0 end
+  local n = tonumber(s)
+  if n and n > 0 and n < 256 then
+    n = math.floor(n)
+    return PLATFORM_KEY_TO_VK[n] or n
+  end
+  local map = {
+    F1 = 0x70, F2 = 0x71, F3 = 0x72, F4 = 0x73, F5 = 0x74, F6 = 0x75,
+    F7 = 0x76, F8 = 0x77, F9 = 0x78, F10 = 0x79, F11 = 0x7A, F12 = 0x7B,
+    ENTER = 0x0D, ESC = 0x1B, ESCAPE = 0x1B, SPACE = 0x20, TAB = 0x09, BACKSPACE = 0x08,
+    INSERT = 0x2D, DELETE = 0x2E, HOME = 0x24, END = 0x23, PAGEUP = 0x21, PAGEDOWN = 0x22,
+    LEFT = 0x25, RIGHT = 0x27, UP = 0x26, DOWN = 0x28,
+  }
+  if map[s] then return map[s] end
+  if #s == 1 then
+    local b = s:byte(1)
+    if (b >= 65 and b <= 90) or (b >= 48 and b <= 57) then return b end
+  end
+  return 0
+end
+
+local function read_hotkey(ctx, key, def_vk)
+  return {
+    vk = parse_vk(cfg_str(ctx, key .. "_vk", cfg_str(ctx, key, tostring(def_vk or "")))),
+    ctrl = cfg_bool(ctx, key .. "_ctrl", false),
+    alt = cfg_bool(ctx, key .. "_alt", false),
+    shift = cfg_bool(ctx, key .. "_shift", false),
+  }
+end
+
+local VK_KEY_NAMES = {
+  [0x0D] = "Enter", [0x1B] = "Esc", [0x08] = "Backspace", [0x09] = "Tab", [0x20] = "Space",
+  [0x2E] = "Delete", [0x2D] = "Insert", [0x24] = "Home", [0x23] = "End",
+  [0x21] = "PageUp", [0x22] = "PageDown", [0x25] = "Left", [0x27] = "Right",
+  [0x26] = "Up", [0x28] = "Down", [0xBD] = "-", [0xBB] = "=", [0xBC] = ",",
+  [0xBE] = ".", [0xBF] = "/", [0xBA] = ";", [0xDE] = "'", [0xDB] = "[",
+  [0xDD] = "]", [0xDC] = "\\", [0xC0] = "`",
+}
+
+local function hotkey_label(hk)
+  if not hk or hk.vk <= 0 then return "未绑定" end
+  local parts = {}
+  if hk.ctrl then parts[#parts + 1] = "Ctrl" end
+  if hk.alt then parts[#parts + 1] = "Alt" end
+  if hk.shift then parts[#parts + 1] = "Shift" end
+  local name
+  if hk.vk >= 0x70 and hk.vk <= 0x7B then
+    name = "F" .. tostring(hk.vk - 0x70 + 1)
+  elseif (hk.vk >= 0x41 and hk.vk <= 0x5A) or (hk.vk >= 0x30 and hk.vk <= 0x39) then
+    name = string.char(hk.vk)
+  else
+    name = VK_KEY_NAMES[hk.vk] or ("VK" .. tostring(hk.vk))
+  end
+  parts[#parts + 1] = name
+  return table.concat(parts, "+")
+end
+
+local function hotkey_down(ctx, hk)
+  if not hk or hk.vk <= 0 or type(ctx.key_down) ~= "function" then return false end
+  if ctx.key_down(hk.vk) ~= true then return false end
+  if hk.ctrl and ctx.key_down(0x11) ~= true then return false end
+  if hk.alt and ctx.key_down(0x12) ~= true then return false end
+  if hk.shift and ctx.key_down(0x10) ~= true then return false end
+  return true
+end
+
 local function configured_aoi(ctx)
   local enabled = ctx.setting("aoi_enabled", false) == true
   local scale = ctx.setting("aoi_scale", 3.0)
@@ -805,7 +908,7 @@ function mod.on_start(ctx)
   end
   pinned = ctx.setting("always_on", false) == true
   -- 工具箱点开关时会写一个带序号的 command，运行时按它切换常驻；
-  -- F9 仍然只在游戏内切换，不会去改配置文件。
+  -- 常驻快捷键仍然只在游戏内切换，不会去改配置文件。
   last_cmd = tostring(ctx.setting("command", ""))
   scan_key, pin_key = false, false
   scan_blocked = true
@@ -827,7 +930,7 @@ function mod.on_tick(ctx, dt)
 
   local step = math.min(math.max(dt or 0, 0), 0.5)
 
-  -- 工具箱开关写入 command（on/off + 序号）后立即应用；F9 只切内存，
+  -- 工具箱开关写入 command（on/off + 序号）后立即应用；常驻快捷键只切内存，
   -- 不回写配置，所以下一个命令序号变化前不会被覆盖。
   local cmd = tostring(ctx.setting("command", "") or "")
   if cmd ~= "" and cmd ~= last_cmd then
@@ -838,24 +941,27 @@ function mod.on_tick(ctx, dt)
     end
   end
 
-  local v_now, f9_now = false, false
-  if ctx.key_down then
-    local ok1, pressed = pcall(ctx.key_down, KEY_SCAN)
-    v_now = ok1 and pressed == true
-    local ok2, held = pcall(ctx.key_down, KEY_PIN)
-    f9_now = ok2 and held == true
+  -- 每帧读取快捷键配置（工具箱改键后立即生效）；默认 V / F9。
+  local scan_hk = read_hotkey(ctx, "hotkey_scan", DEFAULT_SCAN_VK)
+  local pin_hk = read_hotkey(ctx, "hotkey_pin", DEFAULT_PIN_VK)
+  local scan_now, pin_now = false, false
+  if type(ctx.key_down) == "function" then
+    local ok1, pressed = pcall(hotkey_down, ctx, scan_hk)
+    scan_now = ok1 and pressed == true
+    local ok2, held = pcall(hotkey_down, ctx, pin_hk)
+    pin_now = ok2 and held == true
   end
-  if v_now and not scan_key then
+  if scan_now and not scan_key then
     pulse_left = configured_pulse(ctx)
   end
-  scan_key = v_now
-  if f9_now and not pin_key then
+  scan_key = scan_now
+  if pin_now and not pin_key then
     pinned = not pinned
     if not pinned then
       pulse_left = 0
     end
   end
-  pin_key = f9_now
+  pin_key = pin_now
   if pulse_left > 0 then
     pulse_left = math.max(0, pulse_left - step)
   end
@@ -980,12 +1086,14 @@ function mod.on_tick(ctx, dt)
   local active_aoi = sync_aoi(ctx, g)
   local aoi_tag = active_aoi and string.format(" · AOI x%.1f", active_aoi) or ""
 
+  local scan_label = hotkey_label(scan_hk)
+  local pin_label = hotkey_label(pin_hk)
   if pinned then
-    ctx.report("active", status_with_count("常驻：特殊奇波 " .. meters .. "m（内存=" .. tostring(actual) .. "，按 F9 回安全脉冲）" .. aoi_tag, special_now, target_hint))
+    ctx.report("active", status_with_count("常驻：特殊奇波 " .. meters .. "m（内存=" .. tostring(actual) .. "，按 " .. pin_label .. " 回安全脉冲）" .. aoi_tag, special_now, target_hint))
   elseif pulse_left > 0 then
     ctx.report("active", status_with_count(string.format("脉冲扫描中：%.1fs 后还原 %d（内存=%s）", pulse_left, BASE_OUTER, tostring(actual)) .. aoi_tag, special_now, target_hint))
   else
-    ctx.report("active", status_with_count("待机：已还原 " .. BASE_OUTER .. "（内存=" .. tostring(actual) .. "，按 V 扫 " .. configured_pulse(ctx) .. " 秒 / F9 常驻）" .. aoi_tag, special_now, target_hint))
+    ctx.report("active", status_with_count("待机：已还原 " .. BASE_OUTER .. "（内存=" .. tostring(actual) .. "，按 " .. scan_label .. " 扫 " .. configured_pulse(ctx) .. " 秒 / " .. pin_label .. " 常驻）" .. aoi_tag, special_now, target_hint))
   end
 end
 
