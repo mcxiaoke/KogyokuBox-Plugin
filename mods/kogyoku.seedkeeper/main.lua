@@ -12,6 +12,7 @@ local OP_TIMEOUT = 2.5
 local FAIL_RETRY = 2.5
 local HARVEST_COOLDOWN = 2.0
 local CLAIM_COOLDOWN = 1.5
+local TOPUP_FAIL_COOLDOWN = 60.0
 local DEFAULT_MAX_SLOTS = 12
 local DEFAULT_TARGETS = "1,8,6,4"
 
@@ -22,6 +23,7 @@ local meta_cache = {}
 local meta_pending = {}
 local meta_pending_set = {}
 local meta_pending_head = 1
+local meta_pending_tail = 0
 local META_CHUNK = 20
 
 local function seed_lua_tpl()
@@ -34,11 +36,12 @@ end
 
 local function read_meta(itemId)
   itemId = tonumber(itemId) or 0
-  if itemId <= 0 then return nil end
+  if itemId <= 0 then return false end
   local ok, row = pcall(function()
     return CS.Azur.Gameplay.Table.TDHomeSeedsTable.GetConfigByItemId(itemId)
   end)
-  if not ok or row == nil then return nil end
+  if not ok then return nil end
+  if row == nil then return false end
   local row_id, cid, star, name = 0, 0, 0, ""
   pcall(function() row_id = tonumber(row.id) or 0 end)
   pcall(function() star = tonumber(row.cropStar) or 0 end)
@@ -75,14 +78,17 @@ local function queue_meta(itemId)
   if itemId <= 0 then return end
   if meta_cache[itemId] == nil and not meta_pending_set[itemId] then
     meta_pending_set[itemId] = true
-    meta_pending[#meta_pending + 1] = itemId
+    meta_pending_tail = meta_pending_tail + 1
+    meta_pending[meta_pending_tail] = itemId
   end
 end
 
 -- 每次 state 调用最多解析 META_CHUNK 个新物品 ID，避免一次遍历上百个背包物品触发 100ms 预算上限。
+-- 必须使用显式 meta_pending_tail 而不是 #meta_pending，否则头部置 nil 产生空洞后 #meta_pending 会提前返回 0，
+-- 导致剩余背包种子尚未建立索引就被提前输出残缺列表。
 local function resolve_pending_meta()
   local resolved = 0
-  while meta_pending_head <= #meta_pending and resolved < META_CHUNK do
+  while meta_pending_head <= meta_pending_tail and resolved < META_CHUNK do
     local id = meta_pending[meta_pending_head]
     meta_pending[meta_pending_head] = nil
     meta_pending_head = meta_pending_head + 1
@@ -92,12 +98,13 @@ local function resolve_pending_meta()
     end
     resolved = resolved + 1
   end
-  if meta_pending_head > #meta_pending then
+  if meta_pending_head > meta_pending_tail then
     meta_pending = {}
     meta_pending_set = {}
     meta_pending_head = 1
+    meta_pending_tail = 0
   end
-  return meta_pending_head <= #meta_pending
+  return meta_pending_head <= meta_pending_tail
 end
 
 local function field_house()
@@ -126,8 +133,9 @@ function M.state()
   local fh, dict = field_house()
   if fh == nil then return "ERR|no-field-house" end
 
-  -- 一次遍历 BuildDatas：同时收集成熟作物与种子仓原始条目。
+  -- 一次遍历 BuildDatas：同时收集成熟作物、在种田地完成时间与种子仓原始条目。
   local mature = {}
+  local crops = {}
   if dict ~= nil then
     local e = dict:GetEnumerator()
     while e:MoveNext() do
@@ -137,6 +145,21 @@ function M.state()
         local st = tostring(crop.state)
         local stn = tonumber(st:match("(%d+)%s*$")) or 0
         if stn == 4 then mature[#mature + 1] = tonumber(b.guid) or 0 end
+        local is_tree = false
+        pcall(function() is_tree = crop.homeBuildCropTreeData ~= nil end)
+        if not is_tree then
+          local bid = 0
+          pcall(function() bid = tonumber(b.buildId) or tonumber(b.build_id) or tonumber(b.id) or 0 end)
+          if bid == 20161 or bid == 20331 then
+            local sid = 0
+            pcall(function() sid = tonumber(crop.seedId) or tonumber(crop.seed_id) or 0 end)
+            if sid > 0 then
+              local fin = 0
+              pcall(function() fin = tonumber(crop.finishTime) or tonumber(crop.stateFinishTime) or tonumber(crop.state_finish_time) or 0 end)
+              crops[#crops + 1] = { bid = bid, fin = math.floor(fin), st = stn }
+            end
+          end
+        end
       end
     end
     pcall(function() e:Dispose() end)
@@ -181,7 +204,7 @@ function M.state()
   end
 
   if resolve_pending_meta() then
-    return string.format("INIT|%d", math.max(0, #meta_pending - meta_pending_head + 1))
+    return string.format("INIT|%d", math.max(0, meta_pending_tail - meta_pending_head + 1))
   end
 
   local out = {}
@@ -200,6 +223,7 @@ function M.state()
   end
   add("R|" .. tostring(reward_count))
   for _, guid in ipairs(mature) do add("H|" .. tostring(guid)) end
+  for _, c in ipairs(crops) do add(string.format("C|%d|%d|%d", c.bid, c.fin, c.st)) end
   for _, id in ipairs(bag_ids) do
     local meta = meta_cache[id]
     if meta then
@@ -301,7 +325,7 @@ function M.exchange(guid1, guid2)
   return "1"
 end
 
-M._ver = 4
+M._ver = 6
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
@@ -319,6 +343,7 @@ local pending_state_json = nil
 local last_state_write_at = -STATE_WRITE_GAP
 local pending = nil
 local harvest_due = {}
+local topup_due = {}
 local last_claim_at = -CLAIM_COOLDOWN
 local state = nil
 local rules = nil
@@ -426,7 +451,7 @@ end
 local function parse_state(raw)
   local st = {
     field_guid = 0, max_slots = DEFAULT_MAX_SLOTS, warehouse = {}, bag = {}, bag_by_id = {},
-    rewards = 0, mature = {}, mature_set = {}, warehouse_sig = "", full_sig = "",
+    rewards = 0, mature = {}, mature_set = {}, crops = {}, warehouse_sig = "", full_sig = "",
     error = nil, initializing = false, init_remaining = 0,
   }
   if type(raw) ~= "string" or raw == "" then
@@ -490,6 +515,15 @@ local function parse_state(raw)
           st.mature[#st.mature + 1] = gval
           mparts[#mparts + 1] = tostring(gval)
         end
+      end
+    elseif tag == "C" then
+      local bid, fin, stn = line:match("^C|(%d+)|(%d+)|(%d+)$")
+      if bid then
+        st.crops[#st.crops + 1] = {
+          build_id = tonumber(bid) or 0,
+          finish_time = tonumber(fin) or 0,
+          state = tonumber(stn) or 0,
+        }
       end
     end
   end
@@ -627,11 +661,19 @@ local function next_warehouse_action(st, plan)
     local slot = wh_by_id[id]
     local bag = st.bag_by_id[id]
     if slot and bag and bag.num > 0 then
-      return {
-        kind = "add", key = "add:" .. tostring(id) .. ":" .. tostring(slot.guid),
-        item_id = id, item_num = bag.num, guid = slot.guid,
-        text = string.format("补入种子 %s ×%d", bag.name ~= "" and bag.name or tostring(id), bag.num),
-      }
+      local key = "add:" .. tostring(id) .. ":" .. tostring(slot.guid)
+      local cd = topup_due[key]
+      if cd and slot.num < cd.slot_num then
+        topup_due[key] = nil
+        cd = nil
+      end
+      if not cd or now >= cd.until_at then
+        return {
+          kind = "add", key = key,
+          item_id = id, item_num = bag.num, guid = slot.guid, slot_num = slot.num,
+          text = string.format("补入种子 %s ×%d", bag.name ~= "" and bag.name or tostring(id), bag.num),
+        }
+      end
     end
   end
   -- 集合一致后检查顺序，按优先级冒泡交换。
@@ -667,19 +709,59 @@ local function flush_runtime_state(ctx, payload, force)
   pcall(ctx.write_state, "runtime.json", payload)
 end
 
+local function json_quote(s)
+  return '"' .. tostring(s or ""):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub("\n", "\\n") .. '"'
+end
+
+local function json_str_array(list)
+  local out = {}
+  for _, v in ipairs(list or {}) do out[#out + 1] = json_quote(v) end
+  return "[" .. table.concat(out, ",") .. "]"
+end
+
 local function write_runtime_state(ctx, info)
   if not ctx or type(ctx.write_state) ~= "function" or not state then return end
   local wh_ids = {}
-  for _, e in ipairs(state.warehouse) do wh_ids[#wh_ids + 1] = tostring(e.id) end
+  local wh_items = {}
+  for _, e in ipairs(state.warehouse) do
+    wh_ids[#wh_ids + 1] = tostring(e.id)
+    wh_items[#wh_items + 1] = string.format("[%d,%d,%d,%d]", e.id, e.num, e.crop_id, e.star)
+  end
+  local bag_sorted = {}
+  for _, e in ipairs(state.bag) do bag_sorted[#bag_sorted + 1] = e end
+  table.sort(bag_sorted, function(a, b) return a.id < b.id end)
+  local bag_items = {}
+  for _, e in ipairs(bag_sorted) do
+    bag_items[#bag_items + 1] = string.format("[%d,%d,%d,%d]", e.id, e.num, e.crop_id, e.star)
+  end
+  local crops_sorted = {}
+  for _, c in ipairs(state.crops or {}) do crops_sorted[#crops_sorted + 1] = c end
+  table.sort(crops_sorted, function(a, b)
+    if a.build_id ~= b.build_id then return a.build_id < b.build_id end
+    if a.finish_time ~= b.finish_time then return a.finish_time < b.finish_time end
+    return a.state < b.state
+  end)
+  local crop_items = {}
+  for _, c in ipairs(crops_sorted) do
+    crop_items[#crop_items + 1] = string.format("[%d,%d,%d]", c.build_id, c.finish_time, c.state)
+  end
+  local r = rules or {}
   local payload = string.format(
-    '{"schema":1,"mode":%s,"warehouse":%d,"max_slots":%d,"rewards":%d,"mature":%d,"warehouse_ids":[%s],"status":%s}',
-    '"' .. tostring(info.mode or "unknown") .. '"',
+    '{"schema":2,"mode":%s,"warehouse":%d,"max_slots":%d,"rewards":%d,"mature":%d,"warehouse_ids":[%s],"warehouse_items":[%s],"bag_items":[%s],"crops":[%s],"star_priority":%s,"auto_claim":%s,"target_crops":%s,"fallback_crops":%s,"status":%s}',
+    json_quote(info.mode or "unknown"),
     #state.warehouse,
     state.max_slots,
     state.rewards,
     #state.mature,
     table.concat(wh_ids, ","),
-    '"' .. tostring(info.text or ""):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub("\n", "\\n") .. '"'
+    table.concat(wh_items, ","),
+    table.concat(bag_items, ","),
+    table.concat(crop_items, ","),
+    json_quote(r.star_priority or "high"),
+    (r.auto_claim == false) and "false" or "true",
+    json_str_array(r.targets),
+    json_str_array(r.fallback),
+    json_quote(info.text or "")
   )
   if payload == last_state_json then
     pending_state_json = nil
@@ -736,6 +818,9 @@ local function send_action(ctx, g, action)
     return true
   end
   pending = nil
+  if action.kind == "add" and (tonumber(action.guid) or 0) > 0 and action.key then
+    topup_due[action.key] = { until_at = now + TOPUP_FAIL_COOLDOWN, slot_num = action.slot_num or 0 }
+  end
   local msg = tostring(res or "helper nil")
   log_error(ctx, string.format("操作失败[%s]：%s", action.text or action.kind, msg))
   retry_at = now + FAIL_RETRY
@@ -795,6 +880,7 @@ function mod.on_start(ctx)
   last_state_write_at = -STATE_WRITE_GAP
   pending = nil
   harvest_due = {}
+  topup_due = {}
   last_claim_at = -CLAIM_COOLDOWN
   state = nil
   rules = parse_rules(ctx)
@@ -847,6 +933,8 @@ local function tick_body(ctx, step)
         harvest_due[pending.guid] = now + HARVEST_COOLDOWN
       elseif pending.kind == "claim" then
         last_claim_at = now
+      elseif pending.kind == "add" and pending.key then
+        topup_due[pending.key] = nil
       end
       pending = nil
       last_error = ""
@@ -855,6 +943,8 @@ local function tick_body(ctx, step)
         harvest_due[pending.guid or 0] = now + HARVEST_COOLDOWN
       elseif pending.kind == "claim" then
         last_claim_at = now
+      elseif pending.kind == "add" and (tonumber(pending.guid) or 0) > 0 and pending.key then
+        topup_due[pending.key] = { until_at = now + TOPUP_FAIL_COOLDOWN, slot_num = pending.slot_num or 0 }
       end
       log_error(ctx, string.format("操作超时[%s]，稍后重试", pending.text or pending.kind))
       pending = nil
@@ -870,9 +960,12 @@ local function tick_body(ctx, step)
     end
   end
 
-  -- 清理过期的作物冷却表
+  -- 清理过期的作物冷却表与叠加补入退避表
   for guid, until_at in pairs(harvest_due) do
     if until_at <= now and not state.mature_set[guid] then harvest_due[guid] = nil end
+  end
+  for key, cd in pairs(topup_due) do
+    if cd.until_at <= now then topup_due[key] = nil end
   end
 
   tick_stage = "plan"

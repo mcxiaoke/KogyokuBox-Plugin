@@ -82,6 +82,9 @@ local function new_env(opts)
     for guid, on in pairs(state.mature) do if on then mature_ids[#mature_ids + 1] = guid end end
     table.sort(mature_ids)
     for _, guid in ipairs(mature_ids) do out[#out + 1] = "H|" .. tostring(guid) end
+    for _, c in ipairs(opts.crops or {}) do
+      out[#out + 1] = string.format("C|%d|%d|%d", c[1] or 0, c[2] or 0, c[3] or 0)
+    end
     local bag_ids = {}
     for id, num in pairs(state.bag) do if num > 0 then bag_ids[#bag_ids + 1] = id end end
     table.sort(bag_ids)
@@ -113,7 +116,7 @@ local function new_env(opts)
           state.helper_loaded = true
           return { "ok" }
         end
-        if code:find('M._ver == 4', 1, true) then
+        if code:find('M._ver == 6', 1, true) then
           return { state.helper_loaded and "1" or "0" }
         end
         if code:find("M.state()", 1, true) then
@@ -145,6 +148,10 @@ local function new_env(opts)
           if op == 1 then
             state.calls.add = state.calls.add + 1
             if state.fail_add then return { "0|mock-add-fail" } end
+            if guid > 0 and state.reject_topup_guids and state.reject_topup_guids[guid] then
+              -- 模拟单格堆叠到上限时服务端静默拒收（发包成功但仓库不变）。
+              return { "1" }
+            end
             if (state.bag[item] or 0) < num then return { "0|bag-short" } end
             state.bag[item] = state.bag[item] - num
             if state.bag[item] <= 0 then state.bag[item] = nil end
@@ -497,6 +504,51 @@ do
   check("同类型种子叠加到已有槽位且不新建重复槽位",
     #st.warehouse == 1 and st.warehouse[1].guid == 901 and st.warehouse[1].num == 7)
   check("背包中的同类种子已全部补入", (st.bag[310017] or 0) == 0)
+end
+
+-- 15. 已有槽位叠加被服务端拒收（如单格堆叠达上限）时进入槽位退避，不死循环也不阻塞后续操作
+do
+  local ctx, st = new_env({
+    target_crops = "1,8,6,4",
+    warehouse = { { 310005, 999, 950 } },
+    bag = { [310005] = 10, [310001] = 2 },
+    rewards = 1,
+    mature = { 9501 },
+  })
+  st.reject_topup_guids = { [950] = true }
+  mod.on_start(ctx)
+  -- 推进 20 秒：足够完成新槽位补入、1 次满格叠加超时、以及后续领暂存与收获
+  ticks(ctx, 20.0)
+  check("满格叠加超时后进入 60s 退避，不会每 5 秒重复发包", st.calls.add == 2)
+  check("其他目标种子正常补入仓库", same_list(wh_ids(st), { 310005, 310001 }))
+  check("不阻塞自动领取暂存奖励", st.calls.claim >= 1 and st.rewards == 0)
+  check("不阻塞自动收获成熟作物", st.calls.harvest >= 1 and next(st.mature) == nil)
+  -- 模拟该槽位被消耗掉 1 颗且服务端恢复可叠加：应立刻解除退避完成补入
+  st.warehouse[1].num = 998
+  st.reject_topup_guids[950] = nil
+  ticks(ctx, 2.0)
+  check("槽位数量减少后立即解除退避并完成补入", st.warehouse[1].num == 1008 and (st.bag[310005] or 0) == 0)
+end
+
+-- 16. runtime.json (schema 2) 应输出实时仓库/背包明细、在种田地完成时间及生效规则
+do
+  local ctx, st = new_env({
+    target_crops = "1,8",
+    fallback_crops = "9",
+    star_priority = "low",
+    auto_claim = true,
+    warehouse = { { 310001, 12, 960 } },
+    bag = { [310031] = 25 },
+    crops = { { 20331, 1766301200, 2 }, { 20161, 1766300600, 2 } },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 1.5)
+  local rt = st.files["runtime.json"] or ""
+  check("runtime.json 升级到 schema 2", rt:find('"schema":2', 1, true) ~= nil)
+  check("runtime.json 包含 warehouse_items 明细", rt:find('"warehouse_items":[[310001,12,1,1]]', 1, true) ~= nil)
+  check("runtime.json 包含 bag_items 明细", rt:find('"bag_items":[[310031,25,9,1]]', 1, true) ~= nil)
+  check("runtime.json 包含排序后的在种田地 crops", rt:find('"crops":[[20161,1766300600,2],[20331,1766301200,2]]', 1, true) ~= nil)
+  check("runtime.json 包含生效托管规则", rt:find('"star_priority":"low"', 1, true) ~= nil and rt:find('"target_crops":["1","8"]', 1, true) ~= nil and rt:find('"fallback_crops":["9"]', 1, true) ~= nil)
 end
 
 if failed > 0 then
