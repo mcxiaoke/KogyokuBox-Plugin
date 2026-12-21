@@ -595,24 +595,30 @@ if type(L_PlayerStore) == "table" then
   end
 
   local abyssStart, abyssEnd, abyssStar, abyssStarMax = 0, 0, 0, 21
+  local mythicalReady = false
+  local nebulaMythUnlocked, nebulaMythCycle, nebulaMythCanShow = false, "", false
+  local velvetMythUnlocked, velvetMythCycle, velvetMythCanShow = false, "", false
   pcall(function()
     local sm = CS.Lens.Gameplay.UI.StoreManager.Instance
     if sm ~= nil then
       local BF = CS.System.Reflection.BindingFlags
       local f = sm:GetType():GetField("m_typeDict", BF.Public | BF.NonPublic | BF.Instance)
       local dict = f and f:GetValue(sm)
-      local ab = nil
+      local ab, mapStore = nil, nil
       if dict ~= nil then
         local e = dict:GetEnumerator()
         local fallback = nil
         while e:MoveNext() do
           local key = tostring(e.Current.Key)
-          if key == "Azur.Gameplay.UI.AbbysStore" then
+          if ab == nil and key == "Azur.Gameplay.UI.AbbysStore" then
             ab = e.Current.Value
-            break
           elseif fallback == nil and key:find("AbbysStore", 1, true) then
             fallback = e.Current.Value
           end
+          if mapStore == nil and key:find("Lens.Gameplay.UI.MapStore", 1, true) then
+            mapStore = e.Current.Value
+          end
+          if ab ~= nil and mapStore ~= nil then break end
         end
         if ab == nil then ab = fallback end
         pcall(function() e:Dispose() end)
@@ -632,6 +638,44 @@ if type(L_PlayerStore) == "table" then
         local okAvail, maxStar = pcall(function() return ab:OnGetModeAvailableStarNum(3) end)
         if okAvail and type(maxStar) == "number" and maxStar > 0 then
           abyssStarMax = math.floor(maxStar)
+        end
+      end
+      if mapStore ~= nil then
+        local mt = mapStore:GetType()
+        local fU = mt:GetField("m_mythicalPetTipUnlockCache", BF.Public | BF.NonPublic | BF.Instance)
+        local dU = fU and fU:GetValue(mapStore)
+        if dU ~= nil then
+          mythicalReady = true
+          local eu = dU:GetEnumerator()
+          while eu:MoveNext() do
+            local k = tonumber(eu.Current.Key)
+            if k == 100 then nebulaMythUnlocked = eu.Current.Value == true
+            elseif k == 101 then velvetMythUnlocked = eu.Current.Value == true end
+          end
+          pcall(function() eu:Dispose() end)
+        end
+        local fC = mt:GetField("m_mythicalPetTipCycleCache", BF.Public | BF.NonPublic | BF.Instance)
+        local dC = fC and fC:GetValue(mapStore)
+        if dC ~= nil then
+          mythicalReady = true
+          local ec = dC:GetEnumerator()
+          while ec:MoveNext() do
+            local k = tonumber(ec.Current.Key)
+            local v = tostring(ec.Current.Value or ""):gsub("[^%w_%-]", "")
+            if k == 100 then nebulaMythCycle = v
+            elseif k == 101 then velvetMythCycle = v end
+          end
+          pcall(function() ec:Dispose() end)
+        end
+        local okN, canN = pcall(function() return mapStore:CanShowMythicalPetExploreTip(100) end)
+        if okN and type(canN) == "boolean" then
+          mythicalReady = true
+          nebulaMythCanShow = canN
+        end
+        local okV, canV = pcall(function() return mapStore:CanShowMythicalPetExploreTip(101) end)
+        if okV and type(canV) == "boolean" then
+          mythicalReady = true
+          velvetMythCanShow = canV
         end
       end
     end
@@ -685,6 +729,13 @@ if type(L_PlayerStore) == "table" then
     abyss_star_max = abyssStarMax,
     nebula_obtain_count = catalog_obtain_count(500220),
     velvet_obtain_count = catalog_obtain_count(500313),
+    mythical_ready = mythicalReady,
+    nebula_mythical_unlocked = nebulaMythUnlocked,
+    nebula_mythical_cycle = nebulaMythCycle,
+    nebula_mythical_can_show = nebulaMythCanShow,
+    velvet_mythical_unlocked = velvetMythUnlocked,
+    velvet_mythical_cycle = velvetMythCycle,
+    velvet_mythical_can_show = velvetMythCanShow,
     collected_at = nowTs,
   }
   ctx.currencies = {
@@ -1226,12 +1277,15 @@ if ctx.stamina ~= nil then
 end
 if ctx.weekly ~= nil then
   out[#out + 1] = string.format(
-    '  "weekly": {"home_sell_income": %d, "home_sell_limit": %d, "home_sell_valid": %s, "weekly_boss_remain": %d, "weekly_boss_max": %d, "resonance_crystal": %d, "crisis_key": %d, "crisis_key_max": %d, "crisis_bright_key": %d, "crisis_bright_key_max": %d, "abyss_start_at": %d, "abyss_end_at": %d, "abyss_star": %d, "abyss_star_max": %d, "nebula_obtain_count": %d, "velvet_obtain_count": %d, "collected_at": %d},',
+    '  "weekly": {"home_sell_income": %d, "home_sell_limit": %d, "home_sell_valid": %s, "weekly_boss_remain": %d, "weekly_boss_max": %d, "resonance_crystal": %d, "crisis_key": %d, "crisis_key_max": %d, "crisis_bright_key": %d, "crisis_bright_key_max": %d, "abyss_start_at": %d, "abyss_end_at": %d, "abyss_star": %d, "abyss_star_max": %d, "nebula_obtain_count": %d, "velvet_obtain_count": %d, "mythical_ready": %s, "nebula_mythical_unlocked": %s, "nebula_mythical_cycle": "%s", "nebula_mythical_can_show": %s, "velvet_mythical_unlocked": %s, "velvet_mythical_cycle": "%s", "velvet_mythical_can_show": %s, "collected_at": %d},',
     ctx.weekly.home_sell_income, ctx.weekly.home_sell_limit, ctx.weekly.home_sell_valid and "true" or "false",
     ctx.weekly.weekly_boss_remain, ctx.weekly.weekly_boss_max, ctx.weekly.resonance_crystal,
     ctx.weekly.crisis_key, ctx.weekly.crisis_key_max, ctx.weekly.crisis_bright_key, ctx.weekly.crisis_bright_key_max,
     ctx.weekly.abyss_start_at, ctx.weekly.abyss_end_at, ctx.weekly.abyss_star, ctx.weekly.abyss_star_max,
     ctx.weekly.nebula_obtain_count, ctx.weekly.velvet_obtain_count,
+    ctx.weekly.mythical_ready and "true" or "false",
+    ctx.weekly.nebula_mythical_unlocked and "true" or "false", ctx.weekly.nebula_mythical_cycle or "", ctx.weekly.nebula_mythical_can_show and "true" or "false",
+    ctx.weekly.velvet_mythical_unlocked and "true" or "false", ctx.weekly.velvet_mythical_cycle or "", ctx.weekly.velvet_mythical_can_show and "true" or "false",
     ctx.weekly.collected_at)
 end
 if ctx.currencies ~= nil then
@@ -1362,6 +1416,13 @@ if owner ~= "" and (ctx.stamina ~= nil or ctx.weekly ~= nil or ctx.currencies ~=
       tostring(wk and wk.abyss_star or -1),
       tostring(wk and wk.nebula_obtain_count or -1),
       tostring(wk and wk.velvet_obtain_count or -1),
+      tostring(wk and wk.mythical_ready == true),
+      tostring(wk and wk.nebula_mythical_unlocked == true),
+      tostring(wk and wk.nebula_mythical_cycle or ""),
+      tostring(wk and wk.nebula_mythical_can_show == true),
+      tostring(wk and wk.velvet_mythical_unlocked == true),
+      tostring(wk and wk.velvet_mythical_cycle or ""),
+      tostring(wk and wk.velvet_mythical_can_show == true),
       tostring(cur and cur.home_coin or -1),
       tostring(cur and cur.yuni or -1),
       tostring(cur and cur.rainbow_crystal or -1),
@@ -1464,24 +1525,30 @@ if type(L_HomeStore) == "table" then
 end
 
 local abyssStart, abyssEnd, abyssStar, abyssStarMax = 0, 0, 0, 21
+local mythicalReady = false
+local nebulaMythUnlocked, nebulaMythCycle, nebulaMythCanShow = false, "", false
+local velvetMythUnlocked, velvetMythCycle, velvetMythCanShow = false, "", false
 pcall(function()
   local sm = CS.Lens.Gameplay.UI.StoreManager.Instance
   if sm ~= nil then
     local BF = CS.System.Reflection.BindingFlags
     local f = sm:GetType():GetField("m_typeDict", BF.Public | BF.NonPublic | BF.Instance)
     local dict = f and f:GetValue(sm)
-    local ab = nil
+    local ab, mapStore = nil, nil
     if dict ~= nil then
       local e = dict:GetEnumerator()
       local fallback = nil
       while e:MoveNext() do
         local key = tostring(e.Current.Key)
-        if key == "Azur.Gameplay.UI.AbbysStore" then
+        if ab == nil and key == "Azur.Gameplay.UI.AbbysStore" then
           ab = e.Current.Value
-          break
         elseif fallback == nil and key:find("AbbysStore", 1, true) then
           fallback = e.Current.Value
         end
+        if mapStore == nil and key:find("Lens.Gameplay.UI.MapStore", 1, true) then
+          mapStore = e.Current.Value
+        end
+        if ab ~= nil and mapStore ~= nil then break end
       end
       if ab == nil then ab = fallback end
       pcall(function() e:Dispose() end)
@@ -1498,6 +1565,44 @@ pcall(function()
       if okAll and type(curStar) == "number" and curStar >= 0 then abyssStar = math.floor(curStar) end
       local okAvail, maxStar = pcall(function() return ab:OnGetModeAvailableStarNum(3) end)
       if okAvail and type(maxStar) == "number" and maxStar > 0 then abyssStarMax = math.floor(maxStar) end
+    end
+    if mapStore ~= nil then
+      local mt = mapStore:GetType()
+      local fU = mt:GetField("m_mythicalPetTipUnlockCache", BF.Public | BF.NonPublic | BF.Instance)
+      local dU = fU and fU:GetValue(mapStore)
+      if dU ~= nil then
+        mythicalReady = true
+        local eu = dU:GetEnumerator()
+        while eu:MoveNext() do
+          local k = tonumber(eu.Current.Key)
+          if k == 100 then nebulaMythUnlocked = eu.Current.Value == true
+          elseif k == 101 then velvetMythUnlocked = eu.Current.Value == true end
+        end
+        pcall(function() eu:Dispose() end)
+      end
+      local fC = mt:GetField("m_mythicalPetTipCycleCache", BF.Public | BF.NonPublic | BF.Instance)
+      local dC = fC and fC:GetValue(mapStore)
+      if dC ~= nil then
+        mythicalReady = true
+        local ec = dC:GetEnumerator()
+        while ec:MoveNext() do
+          local k = tonumber(ec.Current.Key)
+          local v = tostring(ec.Current.Value or ""):gsub("[^%w_%-]", "")
+          if k == 100 then nebulaMythCycle = v
+          elseif k == 101 then velvetMythCycle = v end
+        end
+        pcall(function() ec:Dispose() end)
+      end
+      local okN, canN = pcall(function() return mapStore:CanShowMythicalPetExploreTip(100) end)
+      if okN and type(canN) == "boolean" then
+        mythicalReady = true
+        nebulaMythCanShow = canN
+      end
+      local okV, canV = pcall(function() return mapStore:CanShowMythicalPetExploreTip(101) end)
+      if okV and type(canV) == "boolean" then
+        mythicalReady = true
+        velvetMythCanShow = canV
+      end
     end
   end
 end)
@@ -1550,6 +1655,13 @@ local weekly = {
   abyss_star_max = abyssStarMax,
   nebula_obtain_count = catalog_obtain_count(500220),
   velvet_obtain_count = catalog_obtain_count(500313),
+  mythical_ready = mythicalReady,
+  nebula_mythical_unlocked = nebulaMythUnlocked,
+  nebula_mythical_cycle = nebulaMythCycle,
+  nebula_mythical_can_show = nebulaMythCanShow,
+  velvet_mythical_unlocked = velvetMythUnlocked,
+  velvet_mythical_cycle = velvetMythCycle,
+  velvet_mythical_can_show = velvetMythCanShow,
   collected_at = nowTs,
 }
 local currencies = {
@@ -1573,6 +1685,13 @@ local fp = table.concat({
   tostring(weekly.abyss_star),
   tostring(weekly.nebula_obtain_count),
   tostring(weekly.velvet_obtain_count),
+  tostring(weekly.mythical_ready == true),
+  tostring(weekly.nebula_mythical_unlocked == true),
+  tostring(weekly.nebula_mythical_cycle or ""),
+  tostring(weekly.nebula_mythical_can_show == true),
+  tostring(weekly.velvet_mythical_unlocked == true),
+  tostring(weekly.velvet_mythical_cycle or ""),
+  tostring(weekly.velvet_mythical_can_show == true),
   tostring(currencies.home_coin),
   tostring(currencies.yuni),
   tostring(currencies.rainbow_crystal),
@@ -1594,12 +1713,15 @@ if stamina ~= nil then
     stamina.current, stamina.max, stamina.recover_elapsed, stamina.recover_interval, stamina.collected_at, stamina.droplet_expire_at or 0)
 end
 parts[#parts + 1] = string.format(
-  '"weekly": {"home_sell_income": %d, "home_sell_limit": %d, "home_sell_valid": %s, "weekly_boss_remain": %d, "weekly_boss_max": %d, "resonance_crystal": %d, "crisis_key": %d, "crisis_key_max": %d, "crisis_bright_key": %d, "crisis_bright_key_max": %d, "abyss_start_at": %d, "abyss_end_at": %d, "abyss_star": %d, "abyss_star_max": %d, "nebula_obtain_count": %d, "velvet_obtain_count": %d, "collected_at": %d}',
+  '"weekly": {"home_sell_income": %d, "home_sell_limit": %d, "home_sell_valid": %s, "weekly_boss_remain": %d, "weekly_boss_max": %d, "resonance_crystal": %d, "crisis_key": %d, "crisis_key_max": %d, "crisis_bright_key": %d, "crisis_bright_key_max": %d, "abyss_start_at": %d, "abyss_end_at": %d, "abyss_star": %d, "abyss_star_max": %d, "nebula_obtain_count": %d, "velvet_obtain_count": %d, "mythical_ready": %s, "nebula_mythical_unlocked": %s, "nebula_mythical_cycle": "%s", "nebula_mythical_can_show": %s, "velvet_mythical_unlocked": %s, "velvet_mythical_cycle": "%s", "velvet_mythical_can_show": %s, "collected_at": %d}',
   weekly.home_sell_income, weekly.home_sell_limit, weekly.home_sell_valid and "true" or "false",
   weekly.weekly_boss_remain, weekly.weekly_boss_max, weekly.resonance_crystal,
   weekly.crisis_key, weekly.crisis_key_max, weekly.crisis_bright_key, weekly.crisis_bright_key_max,
   weekly.abyss_start_at, weekly.abyss_end_at, weekly.abyss_star, weekly.abyss_star_max,
   weekly.nebula_obtain_count, weekly.velvet_obtain_count,
+  weekly.mythical_ready and "true" or "false",
+  weekly.nebula_mythical_unlocked and "true" or "false", weekly.nebula_mythical_cycle or "", weekly.nebula_mythical_can_show and "true" or "false",
+  weekly.velvet_mythical_unlocked and "true" or "false", weekly.velvet_mythical_cycle or "", weekly.velvet_mythical_can_show and "true" or "false",
   weekly.collected_at)
 parts[#parts + 1] = string.format(
   '"currencies": {"home_coin": %d, "yuni": %d, "rainbow_crystal": %d, "star_rainbow": %d, "collected_at": %d}',
