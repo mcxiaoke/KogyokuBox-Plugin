@@ -126,7 +126,40 @@ local function field_house()
   return found, dict
 end
 
+-- 游戏服务端的「无匹配种子」提示走 pageNetCommonTip 弹窗；种子仓托管操作期间
+-- 可能瞬间触发多条同类提示。只关闭内容包含该文案的提示页，不影响其他网络错误提示。
+local function dismiss_no_seed_tip()
+  local l_ui = rawget(_G, "L_UI")
+  if type(l_ui) ~= "table" then return end
+  local ok_open, open = pcall(function() return l_ui:checkPageOpen("pageNetCommonTip") end)
+  if not ok_open or open ~= true then return end
+  local ok_page, page = pcall(function() return l_ui:getPage("pageNetCommonTip") end)
+  if not ok_page or page == nil then return end
+  local matched = false
+  pcall(function()
+    local ok_go, go = pcall(function() return page.gameObject end)
+    if (not ok_go or go == nil) then
+      ok_go, go = pcall(function() return page:get_gameObject() end)
+    end
+    if not ok_go or go == nil then return end
+    local comps = go:GetComponentsInChildren(typeof(CS.TMPro.TMP_Text), true)
+    if comps == nil then return end
+    local n = tonumber(comps.Length) or 0
+    for i = 0, math.min(n - 1, 127) do
+      local text = comps[i].text
+      if type(text) == "string" and text:find("无匹配种子", 1, true) then
+        matched = true
+        break
+      end
+    end
+  end)
+  if matched then
+    pcall(function() l_ui:close("pageNetCommonTip") end)
+  end
+end
+
 function M.state()
+  dismiss_no_seed_tip()
   if type(L_HomeStore) ~= "table" or C_BagMgr == nil then
     return "ERR|no-store"
   end
