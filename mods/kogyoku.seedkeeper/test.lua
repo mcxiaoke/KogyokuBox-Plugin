@@ -134,7 +134,7 @@ local function new_env(opts)
           state.helper_loaded = true
           return { "ok" }
         end
-        if code:find('M._ver == 9', 1, true) or code:find('M._ver == 8', 1, true) or code:find('M._ver == 7', 1, true) or code:find('M._ver == 6', 1, true) then
+        if code:find('M._ver == 10', 1, true) or code:find('M._ver == 9', 1, true) or code:find('M._ver == 8', 1, true) or code:find('M._ver == 7', 1, true) or code:find('M._ver == 6', 1, true) then
           return { state.helper_loaded and "1" or "0" }
         end
         if code:find("M.state()", 1, true) then
@@ -197,6 +197,7 @@ local function new_env(opts)
               state.warehouse[#state.warehouse + 1] = { id = item, num = num, guid = state.next_guid }
               state.next_guid = state.next_guid + 1
             end
+            if state.mock_fallback_tag then return { "1|fallback:" .. state.mock_fallback_tag } end
             return { "1" }
           else
             state.calls.del = state.calls.del + 1
@@ -785,11 +786,14 @@ do
   package.loaded["__kogyoku_seedkeeper"] = nil
   assert(load(helper, "seedkeeper-cb-test"))()
   local h = assert(package.loaded["__kogyoku_seedkeeper"])
-  assert(h.harvest(9001) == "1" and h.harvest(9001) == "1")
-  assert(h.claim() == "1" and h.claim() == "1")
-  assert(h.operate(1, 310001, 1, 0) == "1" and h.operate(2, 310001, 1, 100) == "1")
+  local r1, r2 = h.harvest(9001), h.harvest(9001)
+  local r3, r4 = h.claim(), h.claim()
+  local r5, r6 = h.operate(1, 310001, 1, 0), h.operate(2, 310001, 1, 100)
   package.loaded["__kogyoku_seedkeeper"] = nil
   _G.CS, _G.L_HomeStore = old_cs, old_home
+  check("无 NetManager 时优雅回退并携带 fallback 诊断标记",
+    r1:find("^1|fallback:harvest:") ~= nil and r3:find("^1|fallback:claim:") ~= nil and r5:find("^1|fallback:operate:") ~= nil
+    and r2:find("^1|fallback:") ~= nil and r4:find("^1|fallback:") ~= nil and r6:find("^1|fallback:") ~= nil)
   check("claim 复用同一 System.Action 单例",
     #act_cbs == 2 and act_cbs[1] ~= nil and act_cbs[1] == act_cbs[2])
   check("harvest/operate 复用同一 OnNetMsgCallback 单例",
@@ -905,6 +909,22 @@ do
   ticks(ctx, 2.0)
   check("3 块同时成熟仅发 1 次 harvest_list 且全部收完",
     (st.calls.harvest_list or 0) == 1 and st.calls.harvest == 1 and next(st.mature) == nil and st.rewards == 3)
+end
+
+-- 26. 静默协议回退到原生接口时，宿主侧记录告警日志并照常推进 pending（不会误判失败）
+do
+  local ctx, st = new_env({
+    target_crops = "1",
+    warehouse = {},
+    bag = { [310005] = 2 },
+  })
+  st.mock_fallback_tag = "operate:proto-changed"
+  mod.on_start(ctx)
+  ticks(ctx, 2.0)
+  check("回退告警日志已输出且入仓正常完成",
+    type(st.last_log) == "string" and st.last_log:find("静默无遮罩发包回退", 1, true) ~= nil
+    and st.last_log:find("proto-changed", 1, true) ~= nil
+    and #st.warehouse == 1 and st.warehouse[1].id == 310005)
 end
 
 if failed > 0 then

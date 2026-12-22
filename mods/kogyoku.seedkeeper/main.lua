@@ -7,7 +7,7 @@ local mod = { manages_status = true }
 local TICK_GAP = 0.5
 local IDLE_TICK_GAP = 2.5
 local IMMINENT_MATURE_SEC = 6
-local HELPER_VER = 9
+local HELPER_VER = 10
 local RELOAD_SENTINEL = "__KOGYOKU_SEEDKEEPER_RELOAD__"
 local RULES_GAP = 2.0
 local STATE_WRITE_GAP = 1.0
@@ -352,13 +352,14 @@ end
 -- 客户端数据由服务端 SCHomeSync 推送自动刷新。
 M._silent_sent = 0
 M._fallback_sent = 0
+M._last_silent_err = ""
 
-local function send_silent(proto_name, req_obj)
-  local ok, sent = pcall(function()
+local function send_silent(proto_name, req_obj, refresh_bag)
+  local ok, sent_or_err = pcall(function()
     local nm = CS.Azur.Gameplay.Core.Net.NetManager
-    if nm == nil then return false end
+    if nm == nil then return false, "no-NetManager" end
     local pid = CS.Protocal.ProtoID.CSProtoIDType[proto_name]
-    if pid == nil then return false end
+    if pid == nil then return false, "no-proto-" .. tostring(proto_name) end
     local ch = CS.Lens.Framework.Managers.NetChannel.Main
     if type(nm.SendMessage) == "function" then
       nm.SendMessage(pid, req_obj, make_callback(), false, ch)
@@ -369,14 +370,28 @@ local function send_silent(proto_name, req_obj)
       inst:SendMessage(pid, req_obj, make_callback(), false, ch)
       return true
     end
-    return false
+    return false, "no-SendMessage"
   end)
-  if ok and sent == true then
+  if ok and sent_or_err == true then
     M._silent_sent = M._silent_sent + 1
-    last_bag_full_scan = -100 -- 下次状态读取主动刷新背包，及时捕获新入包种子
+    M._last_silent_err = ""
+    if refresh_bag then
+      last_bag_full_scan = -100 -- 仅在领暂存/退仓等可能产生新背包种类的操作后主动全扫背包
+    end
     return true
   end
+  if not ok then
+    M._last_silent_err = tostring(sent_or_err)
+  else
+    M._last_silent_err = tostring(proto_name) .. ":unavailable"
+  end
   return false
+end
+
+local function fallback_reply(tag)
+  M._fallback_sent = M._fallback_sent + 1
+  local reason = tostring(M._last_silent_err or "unknown"):gsub("[\r\n|]+", " ")
+  return "1|fallback:" .. tostring(tag) .. ":" .. reason
 end
 
 function M.harvest(guid)
@@ -389,14 +404,15 @@ function M.harvest(guid)
   local gnum = tonumber(guid) or 0
   if gnum <= 0 then return "0|bad-guid" end
   local silent_ok = false
-  pcall(function()
+  local ok_req, err_req = pcall(function()
     local req = CS.Protocal.Cs.CSHomeHarvest()
     req.buildGuid = gnum
     req.isPet = by_pet
-    silent_ok = send_silent("CSProtoFieldHarvest", req)
+    silent_ok = send_silent("CSProtoFieldHarvest", req, false)
   end)
   if silent_ok then return "1" end
-  -- 兼容回退（如离线单测或精简环境无 NetManager）
+  if not ok_req then M._last_silent_err = tostring(err_req) end
+  -- 兼容回退（如离线单测或游戏更新导致直发失败）
   local target = nil
   local e = dict:GetEnumerator()
   while e:MoveNext() do
@@ -409,8 +425,7 @@ function M.harvest(guid)
     target.crop:Req_Harvest(make_callback(), by_pet)
   end)
   if not ok then return "0|" .. tostring(err) end
-  M._fallback_sent = M._fallback_sent + 1
-  return "1"
+  return fallback_reply("harvest")
 end
 
 function M.harvest_list(guids_csv)
@@ -428,15 +443,16 @@ function M.harvest_list(guids_csv)
   if #list == 0 then return "0|empty-list" end
   if #list == 1 then return M.harvest(list[1]) end
   local silent_ok = false
-  pcall(function()
+  local ok_req, err_req = pcall(function()
     local req = CS.Protocal.Cs.CSHomeHarvestList()
     local arr = CS.System.Array.CreateInstance(typeof(CS.System.UInt32), #list)
     for i = 1, #list do arr[i - 1] = list[i] end
     req.buildGuids = arr
     req.isPet = by_pet
-    silent_ok = send_silent("CSProtoFieldHarvestList", req)
+    silent_ok = send_silent("CSProtoFieldHarvestList", req, false)
   end)
   if silent_ok then return "1" end
+  if not ok_req then M._last_silent_err = tostring(err_req) end
   return M.harvest(list[1])
 end
 
@@ -451,19 +467,20 @@ function M.claim()
   local fh_guid = tonumber(fh.guid) or 0
   local silent_ok = false
   if fh_guid > 0 then
-    pcall(function()
+    local ok_req, err_req = pcall(function()
       local req = CS.Protocal.Cs.CSUint32()
       req.u32 = fh_guid
-      silent_ok = send_silent("CSProtoGetAutoWorkCropReward", req)
+      silent_ok = send_silent("CSProtoGetAutoWorkCropReward", req, true)
     end)
+    if not ok_req then M._last_silent_err = tostring(err_req) end
   end
   if silent_ok then return "1" end
   local ok, err = pcall(function()
     auto:Req_GetReward(make_action_callback())
   end)
   if not ok then return "0|" .. tostring(err) end
-  M._fallback_sent = M._fallback_sent + 1
-  return "1"
+  last_bag_full_scan = -100
+  return fallback_reply("claim")
 end
 
 function M.operate(op, itemId, itemNum, guid)
@@ -475,7 +492,7 @@ function M.operate(op, itemId, itemNum, guid)
   local fh_guid = tonumber(fh.guid) or 0
   local silent_ok = false
   if fh_guid > 0 then
-    pcall(function()
+    local ok_req, err_req = pcall(function()
       local req = CS.Protocal.Cs.CSOperateSeedStorehouse()
       req.operateType = op_num
       req.buildGuid = fh_guid
@@ -484,8 +501,10 @@ function M.operate(op, itemId, itemNum, guid)
       item.itemnum = tonumber(itemNum) or 0
       item.guid = tonumber(guid) or 0
       req.seed = item
-      silent_ok = send_silent("CSProtoOperateSeedStorehouse", req)
+      -- 仅退仓（op_num == 2）会把仓库种子放回背包，需要刷新背包全量扫描
+      silent_ok = send_silent("CSProtoOperateSeedStorehouse", req, op_num == 2)
     end)
+    if not ok_req then M._last_silent_err = tostring(err_req) end
   end
   if silent_ok then return "1" end
   local kind = nil
@@ -509,8 +528,8 @@ function M.operate(op, itemId, itemNum, guid)
     auto:Req_OperateSeed(kind, tonumber(itemId), tonumber(itemNum), tonumber(guid) or 0, make_callback())
   end)
   if not ok then return "0|" .. tostring(err) end
-  M._fallback_sent = M._fallback_sent + 1
-  return "1"
+  if op_num == 2 then last_bag_full_scan = -100 end
+  return fallback_reply("operate")
 end
 
 function M.exchange(guid1, guid2)
@@ -521,24 +540,24 @@ function M.exchange(guid1, guid2)
   local fh_guid = tonumber(fh.guid) or 0
   local silent_ok = false
   if fh_guid > 0 then
-    pcall(function()
+    local ok_req, err_req = pcall(function()
       local req = CS.Protocal.Cs.CSExchangeSeedLoc()
       req.buildGuid = fh_guid
       req.guid = tonumber(guid1) or 0
       req.targetGuid = tonumber(guid2) or 0
-      silent_ok = send_silent("CSProtoExchangeSeedLoc", req)
+      silent_ok = send_silent("CSProtoExchangeSeedLoc", req, false)
     end)
+    if not ok_req then M._last_silent_err = tostring(err_req) end
   end
   if silent_ok then return "1" end
   local ok, err = pcall(function()
     auto:Req_ExchangeSeed(tonumber(guid1), tonumber(guid2))
   end)
   if not ok then return "0|" .. tostring(err) end
-  M._fallback_sent = M._fallback_sent + 1
-  return "1"
+  return fallback_reply("exchange")
 end
 
-M._ver = 9
+M._ver = 10
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
@@ -564,6 +583,8 @@ local rules = nil
 local last_error = ""
 local tick_stage = "idle"
 local last_budget_log_at = -10
+local fallback_logged_at = {}
+local FALLBACK_LOG_GAP = 300.0
 
 local function log_error(ctx, text)
   if text ~= last_error then
@@ -1142,6 +1163,17 @@ local function send_action(ctx, g, action)
   if res == "1" then
     return true
   end
+  if type(res) == "string" and res:sub(1, 11) == "1|fallback:" then
+    local detail = res:sub(12)
+    local tag = detail:match("^([^:]+)") or action.kind
+    local last_t = fallback_logged_at[tag]
+    if last_t == nil or (now - last_t) >= FALLBACK_LOG_GAP then
+      fallback_logged_at[tag] = now
+      ctx.log(string.format("静默无遮罩发包回退[%s]：%s（已退回游戏原生接口，若频繁出现请检查协议变更）",
+        action.text or tag, detail))
+    end
+    return true
+  end
   pending = nil
   if action.kind == "add" and (tonumber(action.guid) or 0) > 0 and action.key then
     topup_due[action.key] = { until_at = now + TOPUP_FAIL_COOLDOWN, slot_num = action.slot_num or 0 }
@@ -1230,6 +1262,7 @@ function mod.on_start(ctx)
   last_error = ""
   tick_stage = "idle"
   last_budget_log_at = -10
+  fallback_logged_at = {}
   report(ctx, "等待进入大世界")
 end
 
