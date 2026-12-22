@@ -7,7 +7,7 @@ local mod = { manages_status = true }
 local TICK_GAP = 0.5
 local IDLE_TICK_GAP = 2.5
 local IMMINENT_MATURE_SEC = 6
-local HELPER_VER = 7
+local HELPER_VER = 9
 local RELOAD_SENTINEL = "__KOGYOKU_SEEDKEEPER_RELOAD__"
 local RULES_GAP = 2.0
 local STATE_WRITE_GAP = 1.0
@@ -24,11 +24,23 @@ local GAME_HELPER_SRC = [[
 local M = {}
 local seed_tpl_cache = nil
 local meta_cache = {}
+local known_seed_ids = {}
+local known_seed_set = {}
+local last_bag_count = -1
+local last_bag_full_scan = -100
+local BAG_FULL_SCAN_GAP = 8.0
 local meta_pending = {}
 local meta_pending_set = {}
 local meta_pending_head = 1
 local meta_pending_tail = 0
 local META_CHUNK = 20
+
+local function mark_known_seed(id)
+  if id > 0 and not known_seed_set[id] then
+    known_seed_set[id] = true
+    known_seed_ids[#known_seed_ids + 1] = id
+  end
+end
 
 local function seed_lua_tpl()
   if seed_tpl_cache == nil then
@@ -98,7 +110,11 @@ local function resolve_pending_meta()
     meta_pending_head = meta_pending_head + 1
     meta_pending_set[id] = nil
     if meta_cache[id] == nil then
-      meta_cache[id] = read_meta(id)
+      local m = read_meta(id)
+      meta_cache[id] = m
+      if m then mark_known_seed(id) end
+    elseif meta_cache[id] then
+      mark_known_seed(id)
     end
     resolved = resolved + 1
   end
@@ -229,15 +245,39 @@ function M.state()
   local bag_ids = {}
   local okD, bd = pcall(function() return C_BagMgr:getAllItem() end)
   if okD and bd ~= nil then
-    local e = bd:GetEnumerator()
-    while e:MoveNext() do
-      local id = tonumber(e.Current.Key) or 0
-      if id > 0 then
-        bag_ids[#bag_ids + 1] = id
-        queue_meta(id)
+    local now_t = os.clock()
+    local cur_cnt = -1
+    pcall(function() cur_cnt = tonumber(bd.Count) or -1 end)
+    -- 仅在首次、背包物品种数变化、超过 8 秒或仍有待解析元数据时全量遍历背包；
+    -- 常规 tick 只查询已识别的种子 ID，避免每拍扫几百件非种子物品。
+    local need_full = (#known_seed_ids == 0)
+      or (cur_cnt < 0)
+      or (cur_cnt ~= last_bag_count)
+      or ((now_t - last_bag_full_scan) >= BAG_FULL_SCAN_GAP)
+      or (meta_pending_head <= meta_pending_tail)
+    if need_full then
+      local e = bd:GetEnumerator()
+      while e:MoveNext() do
+        local id = tonumber(e.Current.Key) or 0
+        if id > 0 then
+          local m = meta_cache[id]
+          if m == nil then
+            queue_meta(id)
+            bag_ids[#bag_ids + 1] = id
+          elseif m then
+            mark_known_seed(id)
+            bag_ids[#bag_ids + 1] = id
+          end
+        end
+      end
+      pcall(function() e:Dispose() end)
+      last_bag_count = cur_cnt
+      last_bag_full_scan = now_t
+    else
+      for i = 1, #known_seed_ids do
+        bag_ids[i] = known_seed_ids[i]
       end
     end
-    pcall(function() e:Dispose() end)
   end
 
   if resolve_pending_meta() then
@@ -307,6 +347,38 @@ local function make_action_callback()
   return nil
 end
 
+-- 静默无遮罩发包：直接走 NetManager.SendMessage(..., isMask=false, Main)（C# public static 方法），
+-- 彻底避免高层 Req_* 默认 ShowNetMask 弹出全屏透明防点击遮罩拦截玩家鼠标点击与拖拽。
+-- 客户端数据由服务端 SCHomeSync 推送自动刷新。
+M._silent_sent = 0
+M._fallback_sent = 0
+
+local function send_silent(proto_name, req_obj)
+  local ok, sent = pcall(function()
+    local nm = CS.Azur.Gameplay.Core.Net.NetManager
+    if nm == nil then return false end
+    local pid = CS.Protocal.ProtoID.CSProtoIDType[proto_name]
+    if pid == nil then return false end
+    local ch = CS.Lens.Framework.Managers.NetChannel.Main
+    if type(nm.SendMessage) == "function" then
+      nm.SendMessage(pid, req_obj, make_callback(), false, ch)
+      return true
+    end
+    local inst = nm.Instance
+    if inst ~= nil and type(inst.SendMessage) == "function" then
+      inst:SendMessage(pid, req_obj, make_callback(), false, ch)
+      return true
+    end
+    return false
+  end)
+  if ok and sent == true then
+    M._silent_sent = M._silent_sent + 1
+    last_bag_full_scan = -100 -- 下次状态读取主动刷新背包，及时捕获新入包种子
+    return true
+  end
+  return false
+end
+
 function M.harvest(guid)
   local fh, dict = field_house()
   if fh == nil or dict == nil then return "0|no-field-house" end
@@ -314,21 +386,58 @@ function M.harvest(guid)
   if fh.auto ~= nil then
     pcall(function() by_pet = (tonumber(fh.auto.harvestPetGuid) or 0) > 0 end)
   end
+  local gnum = tonumber(guid) or 0
+  if gnum <= 0 then return "0|bad-guid" end
+  local silent_ok = false
+  pcall(function()
+    local req = CS.Protocal.Cs.CSHomeHarvest()
+    req.buildGuid = gnum
+    req.isPet = by_pet
+    silent_ok = send_silent("CSProtoFieldHarvest", req)
+  end)
+  if silent_ok then return "1" end
+  -- 兼容回退（如离线单测或精简环境无 NetManager）
   local target = nil
   local e = dict:GetEnumerator()
   while e:MoveNext() do
     local b = e.Current.Value
-    if tonumber(b.guid) == tonumber(guid) then target = b; break end
+    if tonumber(b.guid) == gnum then target = b; break end
   end
   pcall(function() e:Dispose() end)
   if target == nil or target.crop == nil then return "0|no-crop" end
   local ok, err = pcall(function()
-    -- 有派驻收获奇波时按奇波收获发送，服务器才会套用收获位奇波的 SeedHarvest 等加成；
-    -- 没有派驻时退回玩家收获，保证仍能正常收下成熟作物。
     target.crop:Req_Harvest(make_callback(), by_pet)
   end)
   if not ok then return "0|" .. tostring(err) end
+  M._fallback_sent = M._fallback_sent + 1
   return "1"
+end
+
+function M.harvest_list(guids_csv)
+  local fh = field_house()
+  if fh == nil then return "0|no-field-house" end
+  local by_pet = false
+  if fh.auto ~= nil then
+    pcall(function() by_pet = (tonumber(fh.auto.harvestPetGuid) or 0) > 0 end)
+  end
+  local list = {}
+  for s in tostring(guids_csv or ""):gmatch("(%d+)") do
+    local gnum = tonumber(s) or 0
+    if gnum > 0 then list[#list + 1] = gnum end
+  end
+  if #list == 0 then return "0|empty-list" end
+  if #list == 1 then return M.harvest(list[1]) end
+  local silent_ok = false
+  pcall(function()
+    local req = CS.Protocal.Cs.CSHomeHarvestList()
+    local arr = CS.System.Array.CreateInstance(typeof(CS.System.UInt32), #list)
+    for i = 1, #list do arr[i - 1] = list[i] end
+    req.buildGuids = arr
+    req.isPet = by_pet
+    silent_ok = send_silent("CSProtoFieldHarvestList", req)
+  end)
+  if silent_ok then return "1" end
+  return M.harvest(list[1])
 end
 
 function M.claim()
@@ -339,10 +448,21 @@ function M.claim()
   local n = 0
   pcall(function() n = tonumber(auto.rewards.Count) or 0 end)
   if n <= 0 then return "0|no-rewards" end
+  local fh_guid = tonumber(fh.guid) or 0
+  local silent_ok = false
+  if fh_guid > 0 then
+    pcall(function()
+      local req = CS.Protocal.Cs.CSUint32()
+      req.u32 = fh_guid
+      silent_ok = send_silent("CSProtoGetAutoWorkCropReward", req)
+    end)
+  end
+  if silent_ok then return "1" end
   local ok, err = pcall(function()
     auto:Req_GetReward(make_action_callback())
   end)
   if not ok then return "0|" .. tostring(err) end
+  M._fallback_sent = M._fallback_sent + 1
   return "1"
 end
 
@@ -351,8 +471,25 @@ function M.operate(op, itemId, itemNum, guid)
   if fh == nil then return "0|no-field-house" end
   local auto = fh.auto
   if auto == nil then return "0|no-auto-data" end
+  local op_num = tonumber(op) == 2 and 2 or 1
+  local fh_guid = tonumber(fh.guid) or 0
+  local silent_ok = false
+  if fh_guid > 0 then
+    pcall(function()
+      local req = CS.Protocal.Cs.CSOperateSeedStorehouse()
+      req.operateType = op_num
+      req.buildGuid = fh_guid
+      local item = CS.Protocal.Cs.CommonItem()
+      item.itemid = tonumber(itemId) or 0
+      item.itemnum = tonumber(itemNum) or 0
+      item.guid = tonumber(guid) or 0
+      req.seed = item
+      silent_ok = send_silent("CSProtoOperateSeedStorehouse", req)
+    end)
+  end
+  if silent_ok then return "1" end
   local kind = nil
-  if tonumber(op) == 2 then
+  if op_num == 2 then
     local ok, v = pcall(function() return CS.Protocal.Cs.HomeOperateAutoWorkType.HoawtDel end)
     if ok then kind = v end
     if kind == nil then
@@ -372,6 +509,7 @@ function M.operate(op, itemId, itemNum, guid)
     auto:Req_OperateSeed(kind, tonumber(itemId), tonumber(itemNum), tonumber(guid) or 0, make_callback())
   end)
   if not ok then return "0|" .. tostring(err) end
+  M._fallback_sent = M._fallback_sent + 1
   return "1"
 end
 
@@ -380,14 +518,27 @@ function M.exchange(guid1, guid2)
   if fh == nil then return "0|no-field-house" end
   local auto = fh.auto
   if auto == nil then return "0|no-auto-data" end
+  local fh_guid = tonumber(fh.guid) or 0
+  local silent_ok = false
+  if fh_guid > 0 then
+    pcall(function()
+      local req = CS.Protocal.Cs.CSExchangeSeedLoc()
+      req.buildGuid = fh_guid
+      req.guid = tonumber(guid1) or 0
+      req.targetGuid = tonumber(guid2) or 0
+      silent_ok = send_silent("CSProtoExchangeSeedLoc", req)
+    end)
+  end
+  if silent_ok then return "1" end
   local ok, err = pcall(function()
     auto:Req_ExchangeSeed(tonumber(guid1), tonumber(guid2))
   end)
   if not ok then return "0|" .. tostring(err) end
+  M._fallback_sent = M._fallback_sent + 1
   return "1"
 end
 
-M._ver = 7
+M._ver = 9
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
@@ -940,6 +1091,7 @@ local function set_pending(action, sig_kind)
     base_wh = state and state.warehouse_sig or "",
     base_rewards = state and state.rewards or 0,
     base_mature = (state and action.guid and state.mature_set[action.guid]) and true or false,
+    started_at = now,
     deadline = now + OP_TIMEOUT,
     sig_kind = sig_kind,
   }
@@ -951,6 +1103,12 @@ local function pending_resolved()
   if not pending or not state then return false end
   if pending.kind == "harvest" then
     return not state.mature_set[pending.guid]
+  elseif pending.kind == "harvest_list" then
+    local done_cnt = 0
+    for _, guid in ipairs(pending.guids or {}) do
+      if not state.mature_set[guid] then done_cnt = done_cnt + 1 end
+    end
+    return done_cnt == #(pending.guids or {}) or (done_cnt > 0 and (now - (pending.started_at or now)) >= 0.8)
   elseif pending.kind == "claim" then
     return state.rewards < pending.base_rewards or state.rewards == 0
   else
@@ -962,6 +1120,10 @@ local function send_action(ctx, g, action)
   local expr
   if action.kind == "harvest" then
     expr = string.format("harvest(%d)", action.guid)
+  elseif action.kind == "harvest_list" then
+    local parts = {}
+    for i, guid in ipairs(action.guids or {}) do parts[i] = tostring(guid) end
+    expr = string.format("harvest_list(%q)", table.concat(parts, ","))
   elseif action.kind == "claim" then
     expr = "claim()"
   elseif action.kind == "add" then
@@ -1003,13 +1165,26 @@ local function choose_action(ctx, st, plan)
   if rules.auto_claim and st.rewards > 0 and now - last_claim_at >= CLAIM_COOLDOWN then
     return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
   end
-  -- 4. 自动收获成熟作物。
+  -- 4. 自动收获成熟作物（多块同时成熟时走批量收获协议一次收完，大幅减少发包次数）。
   if rules.auto_harvest and #st.mature > 0 then
+    local ready = {}
     for _, guid in ipairs(st.mature) do
       local due = harvest_due[guid] or 0
       if now >= due then
-        return { kind = "harvest", key = "harvest:" .. tostring(guid), guid = guid, text = "收获成熟作物" }
+        ready[#ready + 1] = guid
+        if #ready >= 32 then break end
       end
+    end
+    if #ready == 1 then
+      local guid = ready[1]
+      return { kind = "harvest", key = "harvest:" .. tostring(guid), guid = guid, text = "收获成熟作物" }
+    elseif #ready > 1 then
+      return {
+        kind = "harvest_list",
+        key = "harvest_list:" .. tostring(ready[1]) .. ":" .. tostring(#ready),
+        guids = ready,
+        text = string.format("批量收获成熟作物（%d 块）", #ready),
+      }
     end
   end
   return nil
@@ -1099,6 +1274,10 @@ local function tick_body(ctx, step)
     if pending_resolved() then
       if pending.kind == "harvest" then
         harvest_due[pending.guid] = now + HARVEST_COOLDOWN
+      elseif pending.kind == "harvest_list" then
+        for _, guid in ipairs(pending.guids or {}) do
+          harvest_due[guid] = now + HARVEST_COOLDOWN
+        end
       elseif pending.kind == "claim" then
         last_claim_at = now
       elseif pending.kind == "add" and pending.key then
@@ -1109,6 +1288,10 @@ local function tick_body(ctx, step)
     elseif now >= pending.deadline then
       if pending.kind == "harvest" then
         harvest_due[pending.guid or 0] = now + HARVEST_COOLDOWN
+      elseif pending.kind == "harvest_list" then
+        for _, guid in ipairs(pending.guids or {}) do
+          harvest_due[guid] = now + HARVEST_COOLDOWN
+        end
       elseif pending.kind == "claim" then
         last_claim_at = now
       elseif pending.kind == "add" and (tonumber(pending.guid) or 0) > 0 and pending.key then
@@ -1159,7 +1342,9 @@ local function tick_body(ctx, step)
   local busy = pending ~= nil or action ~= nil or state.rewards > 0 or #state.mature > 0 or now < retry_at
   if not busy and (state.server_now or 0) > 0 and state.crops then
     for _, c in ipairs(state.crops) do
-      if (c.finish_time or 0) > 0 and (c.finish_time - state.server_now) <= IMMINENT_MATURE_SEC then
+      local fin = c.finish_time or 0
+      local rem = fin - state.server_now
+      if fin > 0 and (c.state or 0) ~= 4 and rem >= -10 and rem <= IMMINENT_MATURE_SEC then
         busy = true
         break
       end

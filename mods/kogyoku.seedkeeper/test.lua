@@ -134,12 +134,26 @@ local function new_env(opts)
           state.helper_loaded = true
           return { "ok" }
         end
-        if code:find('M._ver == 7', 1, true) or code:find('M._ver == 6', 1, true) then
+        if code:find('M._ver == 9', 1, true) or code:find('M._ver == 8', 1, true) or code:find('M._ver == 7', 1, true) or code:find('M._ver == 6', 1, true) then
           return { state.helper_loaded and "1" or "0" }
         end
         if code:find("M.state()", 1, true) then
           state.state_calls = (state.state_calls or 0) + 1
           return { serialize() }
+        end
+        local hlist = code:match('M%.harvest_list%("([^"]+)"%)')
+        if hlist then
+          state.calls.harvest_list = (state.calls.harvest_list or 0) + 1
+          state.calls.harvest = state.calls.harvest + 1
+          if state.fail_harvest then return { "0|mock-harvest-fail" } end
+          for gs in hlist:gmatch("(%d+)") do
+            local gn = tonumber(gs)
+            if state.mature[gn] then
+              state.mature[gn] = nil
+              state.rewards = state.rewards + 1
+            end
+          end
+          return { "1" }
         end
         local hguid = code:match("M%.harvest%((%d+)%)")
         if hguid then
@@ -781,6 +795,116 @@ do
   check("harvest/operate 复用同一 OnNetMsgCallback 单例",
     #net_cbs == 4 and net_cbs[1] ~= nil and net_cbs[1] == net_cbs[2]
     and net_cbs[2] == net_cbs[3] and net_cbs[3] == net_cbs[4])
+end
+
+-- 24. 无遮罩静默发包：5 条协议全部经 NetManager.Instance:SendMessage(..., isMask=false, Main)，不触发高层 Req_* 遮罩
+do
+  local f = assert(io.open(path, "r"))
+  local src = f:read("*a")
+  f:close()
+  local helper = assert(src:match("local GAME_HELPER_SRC = %[%[(.-)%]%]"))
+  local sent = {}
+  local high_level_calls = 0
+  local old_cs, old_home, old_typeof = _G.CS, _G.L_HomeStore, _G.typeof
+  local auto_obj = {
+    rewards = { Count = 2 },
+    harvestPetGuid = 777,
+    Req_GetReward = function() high_level_calls = high_level_calls + 1 end,
+    Req_OperateSeed = function() high_level_calls = high_level_calls + 1 end,
+    Req_ExchangeSeed = function() high_level_calls = high_level_calls + 1 end,
+  }
+  local fh_build = { guid = 6672, auto = auto_obj, IsFieldHouseBuild = function() return true end }
+  local crop_build = { guid = 9001, crop = { Req_Harvest = function() high_level_calls = high_level_calls + 1 end } }
+  local builds = { fh_build, crop_build }
+  local dict = {
+    GetEnumerator = function()
+      local i = 0
+      local enum = {}
+      function enum:MoveNext()
+        i = i + 1
+        if builds[i] then self.Current = { Value = builds[i] }; return true end
+        return false
+      end
+      function enum:Dispose() end
+      return enum
+    end,
+  }
+  _G.typeof = function(x) return x end
+  _G.L_HomeStore = { getCsHomeStore = function() return { GetBuildDatas = function() return dict end } end }
+  _G.CS = {
+    System = {
+      UInt32 = "UInt32",
+      Array = { CreateInstance = function(_, n) return { Length = n } end },
+      Action = function(fn) return { kind = "act", fn = fn } end,
+    },
+    Lens = { Framework = { Managers = { NetChannel = { Main = "MainChannel" } } } },
+    Protocal = {
+      ProtoID = {
+        CSProtoIDType = {
+          CSProtoFieldHarvest = 6117,
+          CSProtoFieldHarvestList = 6119,
+          CSProtoOperateSeedStorehouse = 6154,
+          CSProtoExchangeSeedLoc = 6155,
+          CSProtoGetAutoWorkCropReward = 6157,
+        },
+      },
+      Cs = {
+        CSHomeHarvest = function() return {} end,
+        CSHomeHarvestList = function() return {} end,
+        CSUint32 = function() return {} end,
+        CSOperateSeedStorehouse = function() return {} end,
+        CSExchangeSeedLoc = function() return {} end,
+        CommonItem = function() return {} end,
+      },
+    },
+    Azur = {
+      Gameplay = {
+        Core = {
+          Net = {
+            OnNetMsgCallback = function(fn) return { kind = "net", fn = fn } end,
+            NetManager = {
+              SendMessage = function(pid, req, cb, isMask, ch)
+                sent[#sent + 1] = { pid = pid, req = req, cb = cb, isMask = isMask, ch = ch }
+              end,
+            },
+          },
+        },
+      },
+    },
+  }
+  package.loaded["__kogyoku_seedkeeper"] = nil
+  assert(load(helper, "seedkeeper-silent-test"))()
+  local h = assert(package.loaded["__kogyoku_seedkeeper"])
+  assert(h.harvest(9001) == "1")
+  assert(h.harvest_list("9001,9002,9003") == "1")
+  assert(h.claim() == "1")
+  assert(h.operate(1, 310001, 5, 0) == "1")
+  assert(h.exchange(101, 102) == "1")
+  package.loaded["__kogyoku_seedkeeper"] = nil
+  _G.CS, _G.L_HomeStore, _G.typeof = old_cs, old_home, old_typeof
+
+  check("无遮罩模式下零调用高层 Req_* 接口", high_level_calls == 0)
+  check("5 条协议全部走 SendMessage 且 isMask=false",
+    #sent == 5
+    and sent[1].pid == 6117 and sent[1].isMask == false and sent[1].req.buildGuid == 9001 and sent[1].req.isPet == true
+    and sent[2].pid == 6119 and sent[2].isMask == false and sent[2].req.buildGuids.Length == 3 and sent[2].req.buildGuids[2] == 9003
+    and sent[3].pid == 6157 and sent[3].isMask == false and sent[3].req.u32 == 6672
+    and sent[4].pid == 6154 and sent[4].isMask == false and sent[4].req.operateType == 1 and sent[4].req.seed.itemid == 310001
+    and sent[5].pid == 6155 and sent[5].isMask == false and sent[5].req.guid == 101 and sent[5].req.targetGuid == 102)
+end
+
+-- 25. 多块作物同时成熟时合并为一次批量收获请求
+do
+  local ctx, st = new_env({
+    target_crops = "1",
+    warehouse = { { 310005, 5, 3001 } },
+    mature = { 9101, 9102, 9103 },
+    auto_claim = "false",
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 2.0)
+  check("3 块同时成熟仅发 1 次 harvest_list 且全部收完",
+    (st.calls.harvest_list or 0) == 1 and st.calls.harvest == 1 and next(st.mature) == nil and st.rewards == 3)
 end
 
 if failed > 0 then
