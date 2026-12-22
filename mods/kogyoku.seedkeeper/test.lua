@@ -780,7 +780,15 @@ do
     Azur = { Gameplay = { Core = { Net = {
       OnNetMsgCallback = function(fn) return { kind = "net", fn = fn } end,
     } } } },
-    Protocal = { Cs = { HomeOperateAutoWorkType = { HoawtAdd = 1, HoawtDel = 2 } } },
+    Protocal = { Cs = {
+      HomeOperateAutoWorkType = { HoawtAdd = 1, HoawtDel = 2 },
+      CSHomeHarvest = function() return {} end,
+      CSHomeHarvestList = function() return {} end,
+      CSUint32 = function() return {} end,
+      CSOperateSeedStorehouse = function() return {} end,
+      CSExchangeSeedLoc = function() return {} end,
+      CommonItem = function() return {} end,
+    } },
     System = { Action = function(fn) return { kind = "act", fn = fn } end },
   }
   package.loaded["__kogyoku_seedkeeper"] = nil
@@ -794,6 +802,8 @@ do
   check("无 NetManager 时优雅回退并携带 fallback 诊断标记",
     r1:find("^1|fallback:harvest:") ~= nil and r3:find("^1|fallback:claim:") ~= nil and r5:find("^1|fallback:operate:") ~= nil
     and r2:find("^1|fallback:") ~= nil and r4:find("^1|fallback:") ~= nil and r6:find("^1|fallback:") ~= nil)
+  check("回退原因保留具体失败细节而非 unavailable",
+    r1:find("no%-NetManager", 1) ~= nil and r5:find("no%-NetManager", 1) ~= nil)
   check("claim 复用同一 System.Action 单例",
     #act_cbs == 2 and act_cbs[1] ~= nil and act_cbs[1] == act_cbs[2])
   check("harvest/operate 复用同一 OnNetMsgCallback 单例",

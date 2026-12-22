@@ -355,7 +355,7 @@ M._fallback_sent = 0
 M._last_silent_err = ""
 
 local function send_silent(proto_name, req_obj, refresh_bag)
-  local ok, sent_or_err = pcall(function()
+  local ok, sent_or_err, err_detail = pcall(function()
     local nm = CS.Azur.Gameplay.Core.Net.NetManager
     if nm == nil then return false, "no-NetManager" end
     local pid = CS.Protocal.ProtoID.CSProtoIDType[proto_name]
@@ -382,6 +382,8 @@ local function send_silent(proto_name, req_obj, refresh_bag)
   end
   if not ok then
     M._last_silent_err = tostring(sent_or_err)
+  elseif err_detail ~= nil and tostring(err_detail) ~= "" then
+    M._last_silent_err = tostring(proto_name) .. ":" .. tostring(err_detail)
   else
     M._last_silent_err = tostring(proto_name) .. ":unavailable"
   end
