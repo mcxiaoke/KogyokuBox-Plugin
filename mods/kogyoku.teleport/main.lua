@@ -17,7 +17,7 @@ local OPTS_GAP = 1.0
 local REVISION_GAP = 0.1
 local READY_GAP = 0.5
 local CLEANUP_EVERY_TPS = 8
-local BRIDGE_VER = 3
+local BRIDGE_VER = 4
 local RELOAD_SENTINEL = "__KOGYOKU_TELEPORT_RELOAD__"
 local TRACK_READ_FRAMES = 12
 local TRACK_VALID_STREAK = 2
@@ -248,6 +248,7 @@ local function tp_error_text(code)
     ["err:bad_args"] = "坐标无效",
     ["err:world_changed"] = "已切换地图，传送取消",
     ["err:ground_not_loaded"] = "目标位置地面未加载，已取消传送",
+    ["err:no_safe_ground"] = "目标附近没有安全落点，已取消传送",
     ["err:transfer_timeout"] = "等待游戏传送完成超时",
     ["err:no_position"] = "传送服务不可用",
     ["err:callback"] = "传送回调不可用",

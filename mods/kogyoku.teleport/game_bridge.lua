@@ -4,9 +4,17 @@
 
 return [[
 local M = {}
-M._ver = 3
+M._ver = 4
 
 local COLLISION_MASK = 2101249
+local LANDING_LIFT = 0.35
+local LANDING_RING_OFFSETS = { 0, 45, -45, 90, -90, 135, -135, 180 }
+local LANDING_NEAR_RADII = { 0, 1.1, 2.1, 4.0, 8.0 }
+local LANDING_FAR_RADII = { 0, 4.0, 8.0, 16.0, 32.0, 64.0 }
+local MIN_LAND_SLOPE = 0.65
+local MAX_WADE_DEPTH = 0.75
+local LANDING_NEAR_WINDOW = 6.0
+local DEGREES = 180.0 / math.pi
 local LEDGER_SOURCE = 128
 local MAP_NAMES = {
   [100] = "新芽山谷",
@@ -907,6 +915,98 @@ local function map_surface(tx, tz, est_y)
   return nil
 end
 
+-- 目标附近安全落点：优先取目标高度附近的可站立地面，过滤深水与 [Puzzle]/[GPO] 假天花板，
+-- 避免落到水下/低层地形后被游戏判定异常并送回传送点。
+local function landing_column(tx, ty, tz, search_h, max_dy)
+  local ground, water = surface_masks()
+  if ground == 0 then return nil end
+  local top = ty + search_h
+  local dist = search_h * 2 + 20
+  local origin = CS.UnityEngine.Vector3(tx, top, tz)
+  local down = CS.UnityEngine.Vector3(0, -1, 0)
+  local hits = raycast_hits(origin, down, dist, ground, false)
+  if not hits then return nil end
+  local count = 0
+  pcall(function() count = hits.Length end)
+  local low = max_dy and (ty - max_dy) or (ty - search_h)
+  local high = max_dy and (ty + max_dy) or (ty + LANDING_NEAR_WINDOW)
+  local best_y, best_score = nil, nil
+  for i = 0, count - 1 do
+    local hit = nil
+    pcall(function() hit = hits[i] end)
+    if hit == nil then pcall(function() hit = hits:GetValue(i) end) end
+    if hit ~= nil and not is_puzzle_ceiling(hit) then
+      local y, ny = nil, nil
+      pcall(function()
+        local pt, nm = hit.point, hit.normal
+        if pt then y = pt.y end
+        if nm then ny = nm.y end
+      end)
+      if type(y) == "number" and type(ny) == "number" and ny >= MIN_LAND_SLOPE
+        and y >= low and y <= high then
+        local dy = y - ty
+        local score = math.abs(dy) * 2.0 + (dy > 0 and dy or 0)
+        if best_score == nil or score < best_score then
+          best_score, best_y = score, y
+        end
+      end
+    end
+  end
+  if best_y == nil then return nil end
+  -- 深水过滤：水面高出地面超过可涉水深度时拒绝，避免落地后触发游戏自动送回。
+  if water ~= 0 then
+    local whits = raycast_hits(origin, down, dist, water, true)
+    if whits then
+      local wcount = 0
+      pcall(function() wcount = whits.Length end)
+      local max_wy = nil
+      for i = 0, wcount - 1 do
+        local whit = nil
+        pcall(function() whit = whits[i] end)
+        if whit == nil then pcall(function() whit = whits:GetValue(i) end) end
+        if whit ~= nil then
+          local wy = nil
+          pcall(function() local pt = whit.point; if pt then wy = pt.y end end)
+          if type(wy) == "number" and (max_wy == nil or wy > max_wy) then max_wy = wy end
+        end
+      end
+      if max_wy ~= nil and max_wy > best_y + MAX_WADE_DEPTH then return nil end
+    end
+  end
+  return best_y
+end
+
+local function find_safe_landing(tx, ty, tz, search_h, yaw)
+  local base_angle = yaw or 0
+  local function search_ring(radii, max_dy)
+    for _, radius in ipairs(radii) do
+      local offsets = radius == 0 and { 0 } or LANDING_RING_OFFSETS
+      local best, best_score = nil, nil
+      for _, deg in ipairs(offsets) do
+        local theta = base_angle + deg / DEGREES
+        local x = tx + math.sin(theta) * radius
+        local z = tz + math.cos(theta) * radius
+        local gy = landing_column(x, ty, z, search_h, max_dy)
+        if gy then
+          local score = math.abs(gy - ty) * 2.0 + radius + math.abs(deg) / 360.0
+          if best_score == nil or score < best_score then
+            local land_yaw = base_angle
+            if radius > 0 then
+              land_yaw = math.atan(tx - x, tz - z) * DEGREES
+            end
+            best = { x = x, y = gy + LANDING_LIFT, z = z, yaw = land_yaw }
+            best_score = score
+          end
+        end
+      end
+      if best then return best end
+    end
+  end
+  -- 先找目标高度附近的地面/平台；没有再向周边找干燥低地，绝不让水面/低层水下地面通过。
+  return search_ring(LANDING_NEAR_RADII, LANDING_NEAR_WINDOW)
+    or search_ring(LANDING_FAR_RADII, nil)
+end
+
 local function call_any(cls, inst, name, ...)
   local args = table.pack(...)
   if inst ~= nil then
@@ -1002,19 +1102,21 @@ function M.tp_start(x, y, z, yaw, max_wait, mode, search_h)
     return "holding"
   end
 
-  -- ground：先原地探测目标地面；map：走大地图点击专用的全高度地面/水面采样。
+  -- ground：在目标附近找安全干燥落点（过滤深水/假天花板）；map：走大地图点击专用采样。
   -- 已加载就直接走原生传送，未加载则挂地形探针等待流式加载。
-  local gy, lift = nil, 0.35
+  local gy = nil
   if mode == "ground" then
-    gy = sample_ground(x, y, z)
-    if gy == nil then gy = broad_surface(x, z, y, search_h) end
+    local land = find_safe_landing(x, y, z, search_h, yaw)
+    if land then
+      state.tx, state.tz, state.yaw = land.x, land.z, land.yaw
+      gy = land.y
+    end
   else
     gy = map_surface(x, z, y)
-    lift = 0
   end
   if gy ~= nil then
     tp = state
-    local ok, err = start_transfer_stage(state, gy + lift)
+    local ok, err = start_transfer_stage(state, gy)
     if not ok then return err end
     return "holding"
   end
@@ -1047,19 +1149,23 @@ function M.tp_tick()
       pcall(tp.probe.release)
       tp.probe = nil
     end
-    local gy, lift = nil, 0.35
+    local gy = nil
     if tp.mode == "ground" then
-      gy = sample_ground(tp.tx, tp.ty, tp.tz)
-      if gy == nil then gy = broad_surface(tp.tx, tp.tz, tp.ty, tp.search_h) end
+      local land = find_safe_landing(tp.tx, tp.ty, tp.tz, tp.search_h, tp.yaw)
+      if land then
+        tp.tx, tp.tz, tp.yaw = land.x, land.z, land.yaw
+        gy = land.y
+      end
     else
       gy = map_surface(tp.tx, tp.tz, tp.ty)
-      lift = 0
     end
     if gy == nil then
+      local mode = tp.mode
       tp = nil
+      if mode == "ground" then return "err:no_safe_ground" end
       return "err:ground_not_loaded"
     end
-    local ok, err = start_transfer_stage(tp, gy + lift)
+    local ok, err = start_transfer_stage(tp, gy)
     if not ok then return err end
     return "holding"
   end
