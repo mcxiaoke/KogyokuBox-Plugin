@@ -4,7 +4,7 @@
 
 return [[
 local M = {}
-M._ver = 2
+M._ver = 3
 
 local COLLISION_MASK = 2101249
 local LEDGER_SOURCE = 128
@@ -17,6 +17,8 @@ local MAP_NAMES = {
 local tp = nil
 local tp_comp = nil
 local tp_orig_check = nil
+local cleanup_op = nil
+local last_cleanup_at = 0
 local map_store_cache = nil
 local ground_mask_cache = nil
 
@@ -1510,6 +1512,33 @@ function M.read_state_file(name)
   end)
   if ok and type(text) == "string" then return text end
   return ""
+end
+
+-- ---- 温和异步释放未使用的流式资产（防止连续同图传送堆积 AssetBundle 与显存） ----
+function M.cleanup_assets(force)
+  if tp ~= nil or is_loading() then
+    return "busy"
+  end
+  if cleanup_op ~= nil then
+    local ok_d, done = pcall(function() return cleanup_op.isDone end)
+    if ok_d and done == false then
+      return "running"
+    end
+    cleanup_op = nil
+  end
+  local now = now_sec()
+  if not force and last_cleanup_at > 0 and (now - last_cleanup_at) < 60.0 then
+    return "cooldown"
+  end
+  local ok, op = pcall(function()
+    return CS.UnityEngine.Resources.UnloadUnusedAssets()
+  end)
+  if ok and op ~= nil then
+    cleanup_op = op
+    last_cleanup_at = now
+    return "started"
+  end
+  return "unavailable"
 end
 
 package.loaded["__kogyoku_teleport"] = M

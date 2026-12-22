@@ -50,8 +50,8 @@ local function new_env(opts)
           state.helper_loaded = true
           return { "ok" }
         end
-        if code:find('package.loaded["__kogyoku_autoshop"] and "1"', 1, true) then
-          return { state.helper_loaded and "1" or "0" }
+        if code:find('__KOGYOKU_AUTOSHOP_RELOAD__', 1, true) and not state.helper_loaded then
+          return { "__KOGYOKU_AUTOSHOP_RELOAD__" }
         end
         if code:find("M.scan_catalog()", 1, true) then
           return { SAMPLE_CATALOG }

@@ -5,6 +5,10 @@
 local mod = { manages_status = true }
 
 local TICK_GAP = 0.5
+local IDLE_TICK_GAP = 2.5
+local IMMINENT_MATURE_SEC = 6
+local HELPER_VER = 7
+local RELOAD_SENTINEL = "__KOGYOKU_SEEDKEEPER_RELOAD__"
 local RULES_GAP = 2.0
 local STATE_WRITE_GAP = 1.0
 local OP_GAP = 0.30
@@ -247,7 +251,13 @@ function M.state()
     local v = tonumber(CS.Lens.Gameplay.UI.PageHomeCropBox.MaxBoxItemCount)
     if v and v > 0 then max_slots = v end
   end)
-  add(string.format("F|%d|%d", tonumber(fh.guid) or 0, max_slots))
+  local srv_now = 0
+  pcall(function()
+    if type(os) == "table" and type(os.time) == "function" then
+      srv_now = tonumber(os.time()) or 0
+    end
+  end)
+  add(string.format("F|%d|%d|%d", tonumber(fh.guid) or 0, max_slots, math.floor(srv_now)))
   for _, w in ipairs(wraw) do
     local meta = meta_cache[w.id]
     if meta then
@@ -270,11 +280,30 @@ function M.state()
   return table.concat(out, "\n")
 end
 
+local noop_net_cb = nil
+local noop_action_cb = nil
+
 local function make_callback()
+  if noop_net_cb ~= nil then return noop_net_cb end
   local ok, cb = pcall(function()
     return CS.Azur.Gameplay.Core.Net.OnNetMsgCallback(function(_code, _msg) end)
   end)
-  if ok and cb ~= nil then return cb end
+  if ok and cb ~= nil then
+    noop_net_cb = cb
+    return cb
+  end
+  return nil
+end
+
+local function make_action_callback()
+  if noop_action_cb ~= nil then return noop_action_cb end
+  local ok, cb = pcall(function()
+    return CS.System.Action(function() end)
+  end)
+  if ok and cb ~= nil then
+    noop_action_cb = cb
+    return cb
+  end
   return nil
 end
 
@@ -311,7 +340,7 @@ function M.claim()
   pcall(function() n = tonumber(auto.rewards.Count) or 0 end)
   if n <= 0 then return "0|no-rewards" end
   local ok, err = pcall(function()
-    auto:Req_GetReward(CS.System.Action(function() end))
+    auto:Req_GetReward(make_action_callback())
   end)
   if not ok then return "0|" .. tostring(err) end
   return "1"
@@ -358,13 +387,14 @@ function M.exchange(guid1, guid2)
   return "1"
 end
 
-M._ver = 6
+M._ver = 7
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
 
 local now = 0
 local tick_acc = 0
+local next_tick_gap = TICK_GAP
 local rules_acc = 0
 local last_action_at = -OP_GAP
 local retry_at = 0
@@ -470,20 +500,21 @@ local function install_helper(g)
 end
 
 -- 正常情况下每帧只做一次 DoString；不再每帧先发一次版本探测。
--- 如果游戏 Lua 侧被清空导致取不到 helper，再重新安装并重试一次。
+-- 如果游戏 Lua 侧被清空或版本升级导致取不到最新 helper，再重新安装并重试一次。
 local function call_helper(g, expr)
   if not helper_ready and not install_helper(g) then return nil end
-  local code = 'local M=package.loaded["__kogyoku_seedkeeper"]; if not M then return "" end; return M.' .. expr
+  local code = 'local M=package.loaded["__kogyoku_seedkeeper"]; if not M or M._ver~=' .. HELPER_VER .. ' then return "' .. RELOAD_SENTINEL .. '" end; return M.' .. expr
   local res = lua_exec(g, code)
-  if (res == nil or res == "") and install_helper(g) then
+  if (res == nil or res == "" or res == RELOAD_SENTINEL) and install_helper(g) then
     res = lua_exec(g, code)
   end
+  if res == RELOAD_SENTINEL then return nil end
   return res
 end
 
 local function parse_state(raw)
   local st = {
-    field_guid = 0, max_slots = DEFAULT_MAX_SLOTS, warehouse = {}, bag = {}, bag_by_id = {},
+    field_guid = 0, max_slots = DEFAULT_MAX_SLOTS, server_now = 0, warehouse = {}, bag = {}, bag_by_id = {},
     rewards = 0, mature = {}, mature_set = {}, crops = {}, warehouse_sig = "", full_sig = "",
     error = nil, initializing = false, init_remaining = 0,
   }
@@ -506,11 +537,15 @@ local function parse_state(raw)
   for line in raw:gmatch("[^\n]+") do
     local tag = line:sub(1, 1)
     if tag == "F" then
-      local guid, maxSlots = line:match("^F|(%d+)|(%d+)$")
+      local guid, maxSlots, srvNow = line:match("^F|(%d+)|(%d+)|(%d+)$")
+      if not guid then
+        guid, maxSlots = line:match("^F|(%d+)|(%d+)$")
+      end
       if guid then st.field_guid = tonumber(guid) or 0 end
       if maxSlots and tonumber(maxSlots) and tonumber(maxSlots) > 0 then
         st.max_slots = tonumber(maxSlots)
       end
+      if srvNow then st.server_now = tonumber(srvNow) or 0 end
     elseif tag == "W" then
       local sid, snum, sguid, cid, star, name = line:match("^W|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(.*)$")
       if sid then
@@ -1001,6 +1036,7 @@ end
 function mod.on_start(ctx)
   now = 0
   tick_acc = 0
+  next_tick_gap = TICK_GAP
   rules_acc = 0
   last_action_at = -OP_GAP
   retry_at = 0
@@ -1119,15 +1155,27 @@ local function tick_body(ctx, step)
   local text = status_text(state, plan, nil)
   write_runtime_state(ctx, { mode = plan.mode, text = text })
   report(ctx, text)
+  -- 空闲稳态自适应降频：无在途操作、无成熟/暂存、无待发动作、且 6 秒内无作物即将成熟时退避到 2.5s，减少游戏 GC 压力。
+  local busy = pending ~= nil or action ~= nil or state.rewards > 0 or #state.mature > 0 or now < retry_at
+  if not busy and (state.server_now or 0) > 0 and state.crops then
+    for _, c in ipairs(state.crops) do
+      if (c.finish_time or 0) > 0 and (c.finish_time - state.server_now) <= IMMINENT_MATURE_SEC then
+        busy = true
+        break
+      end
+    end
+  end
+  next_tick_gap = busy and TICK_GAP or IDLE_TICK_GAP
 end
 
 function mod.on_tick(ctx, dt)
   local step = math.min(math.max(dt or 0, 0), 1.0)
   now = now + step
   tick_acc = tick_acc + step
-  if tick_acc < TICK_GAP then return end
+  if tick_acc < next_tick_gap then return end
   local elapsed = tick_acc
   tick_acc = 0
+  next_tick_gap = TICK_GAP
 
   -- 新版双时钟宿主（提供 budget_info）已在 bootstrap 层区分 wall/cpu 超时并容错，直接交由宿主处理，
   -- 避免在模组侧吞掉错误导致宿主的 CPU 连续超时计数被清零。

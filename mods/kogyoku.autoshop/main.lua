@@ -360,23 +360,33 @@ local function lua_exec(g, code)
   return val
 end
 
-local function ensure_helper(g)
-  if helper_ready then
-    local chk = lua_exec(g, 'return package.loaded["__kogyoku_autoshop"] and "1" or "0"')
-    if chk == "1" then return true end
-    helper_ready = false
-  end
+local RELOAD_SENTINEL = "__KOGYOKU_AUTOSHOP_RELOAD__"
+
+local function install_helper(g)
   local res = lua_exec(g, GAME_HELPER_SRC)
   if res == "ok" then
     helper_ready = true
     return true
   end
+  helper_ready = false
   return false
 end
 
+-- 单次 DoString 调用 helper，仅在游戏重载清空 package.loaded 时才重新安装并重试一次。
 local function call_helper(g, expr)
-  if not ensure_helper(g) then return nil end
-  return lua_exec(g, 'local M=package.loaded["__kogyoku_autoshop"]; if not M then return "" end; return M.' .. expr)
+  if not helper_ready and not install_helper(g) then return nil end
+  local code = 'local M=package.loaded["__kogyoku_autoshop"]; if not M then return "' .. RELOAD_SENTINEL .. '" end; return M.' .. expr
+  local res = lua_exec(g, code)
+  if res == RELOAD_SENTINEL then
+    helper_ready = false
+    if install_helper(g) then
+      res = lua_exec(g, code)
+    else
+      return nil
+    end
+  end
+  if res == RELOAD_SENTINEL then return nil end
+  return res
 end
 
 local function write_runtime_state(ctx)
@@ -764,9 +774,10 @@ function mod.on_tick(ctx, dt)
     end
   end
 
-  -- 定期刷新货币余额与已缓存商店库存
+  -- 定期刷新货币余额与已缓存商店库存（空闲且预拉完成后降频到 10s，减少无谓 DoString）
   balance_acc = balance_acc + elapsed
-  if balance_acc >= BALANCE_GAP then
+  local bal_gap = (run.active or prefetch_wait_shop ~= nil or prefetch_head <= #prefetch_queue) and BALANCE_GAP or 10.0
+  if balance_acc >= bal_gap then
     balance_acc = 0
     local changed = refresh_balances(g)
     if refresh_stocks(g) then changed = true end

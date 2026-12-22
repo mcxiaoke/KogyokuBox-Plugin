@@ -9,6 +9,7 @@ local function stage_runner(game)
   local slot_by_src = {}
   local next_slot = 0
   local miss_sentinel = "__KOGYOKU_STAGE_MISS__"
+  local cached_mgr = nil
 
   local function exec(manager, code)
     local result = assert(game.invoke(manager, "DoString", {"System.String"}, code), "同步阶段未返回结果")
@@ -16,7 +17,8 @@ local function stage_runner(game)
   end
 
   return function(source)
-    local manager = assert(game.find("Lens.Framework.Managers", "LuaManager"), "游戏 Lua 尚未就绪")
+    cached_mgr = cached_mgr or assert(game.find("Lens.Framework.Managers", "LuaManager"), "游戏 Lua 尚未就绪")
+    local manager = cached_mgr
     assert(game.invoke(manager, "IsLuaStarted", {}), "游戏 Lua 尚未就绪")
     if type(source) ~= "string" or #source <= 200 then
       return exec(manager, source)
@@ -45,8 +47,10 @@ return tostring(uid) .. ":" .. CS.UnityEngine.SceneManagement.SceneManager.GetAc
 ]]
 
 local WORLD_SETTLE_SECONDS = 15
+local WORLD_CHECK_GAP = 0.5
 local world_ready_fn, report_fn
-local world_ready_since, world_settled = nil, false
+local world_ready_elapsed, world_settled = 0, false
+local ready_check_acc = WORLD_CHECK_GAP
 
 function mod.on_start(ctx)
   local bridge = ctx.pet_bridge
@@ -62,37 +66,33 @@ function mod.on_start(ctx)
   end, bridge.take, bridge.publish)
   world_ready_fn = ctx.world_ready
   report_fn = ctx.report
-  world_ready_since = nil
+  world_ready_elapsed = 0
   world_settled = false
+  ready_check_acc = WORLD_CHECK_GAP
   ctx.report("active", "等待进入大世界")
 end
 
-function mod.on_tick()
+function mod.on_tick(_, dt)
   if world_ready_fn and report_fn then
-    if world_ready_fn() then
-      if not world_settled then
-        local clock_fn = type(os) == "table" and os.clock or nil
-        if clock_fn then
-          local now = clock_fn()
-          if not world_ready_since then
-            world_ready_since = now
-          elseif (now - world_ready_since) >= WORLD_SETTLE_SECONDS then
-            world_settled = true
-            report_fn("active", "大世界已就绪，等待小玉工具箱同步")
-          end
-        else
-          world_ready_since = (world_ready_since or 0) + 1
-          if world_ready_since >= 900 then
+    local step = (type(dt) == "number" and dt > 0) and math.min(dt, 1.0) or (1.0 / 60.0)
+    ready_check_acc = ready_check_acc + step
+    if ready_check_acc >= WORLD_CHECK_GAP then
+      local span = ready_check_acc
+      ready_check_acc = 0
+      if world_ready_fn() then
+        if not world_settled then
+          world_ready_elapsed = world_ready_elapsed + span
+          if world_ready_elapsed >= WORLD_SETTLE_SECONDS then
             world_settled = true
             report_fn("active", "大世界已就绪，等待小玉工具箱同步")
           end
         end
-      end
-    else
-      world_ready_since = nil
-      if world_settled then
-        world_settled = false
-        report_fn("active", "等待进入大世界")
+      else
+        world_ready_elapsed = 0
+        if world_settled then
+          world_settled = false
+          report_fn("active", "等待进入大世界")
+        end
       end
     end
   end
@@ -107,8 +107,9 @@ function mod.on_stop()
   cancel_active = nil
   world_ready_fn = nil
   report_fn = nil
-  world_ready_since = nil
+  world_ready_elapsed = 0
   world_settled = false
+  ready_check_acc = WORLD_CHECK_GAP
   return true
 end
 

@@ -86,7 +86,11 @@ local function new_env(opts)
 
   local function serialize()
     local out = {}
-    out[#out + 1] = string.format("F|%d|%d", state.field_guid, state.max_slots)
+    if state.server_now then
+      out[#out + 1] = string.format("F|%d|%d|%d", state.field_guid, state.max_slots, state.server_now)
+    else
+      out[#out + 1] = string.format("F|%d|%d", state.field_guid, state.max_slots)
+    end
     for _, e in ipairs(state.warehouse) do
       local m = META[e.id] or { crop = 0, star = 0, name = "未知" }
       out[#out + 1] = string.format("W|%d|%d|%d|%d|%d|%s", e.id, e.num, e.guid, m.crop, m.star, m.name)
@@ -130,10 +134,11 @@ local function new_env(opts)
           state.helper_loaded = true
           return { "ok" }
         end
-        if code:find('M._ver == 6', 1, true) then
+        if code:find('M._ver == 7', 1, true) or code:find('M._ver == 6', 1, true) then
           return { state.helper_loaded and "1" or "0" }
         end
         if code:find("M.state()", 1, true) then
+          state.state_calls = (state.state_calls or 0) + 1
           return { serialize() }
         end
         local hguid = code:match("M%.harvest%((%d+)%)")
@@ -683,6 +688,99 @@ do
       310007, 310032,                   -- 2★：玉米、水灵瓜
       310901,                           -- 月麻固定垫底
     }))
+end
+
+-- 22. 空闲稳态自动退避到 2.5s 轮询，临近成熟（<= 6s）时自动切回 0.5s 高频轮询
+do
+  local ctx, st = new_env({
+    target_crops = "1",
+    warehouse = { { 310005, 5, 2001 } },
+    crops = { { 20161, 1000 + 300, 1 } }, -- 距离成熟还有 300s (bid, finish_time, state)
+  })
+  st.server_now = 1000
+  mod.on_start(ctx)
+  ticks(ctx, 10.0)
+  -- 10 秒内在 2.5s 稳态退避下应只有 ~5 次 state() 轮询（远低于 0.5s 下的 20 次）
+  check("空闲稳态退避至 2.5s 节拍", (st.state_calls or 0) <= 7)
+
+  local ctx2, st2 = new_env({
+    target_crops = "1",
+    warehouse = { { 310005, 5, 2002 } },
+    crops = { { 20161, 1000 + 3, 1 } }, -- 距离成熟仅剩 3s
+  })
+  st2.server_now = 1000
+  mod.on_start(ctx2)
+  ticks(ctx2, 5.0)
+  check("临近成熟保持 0.5s 高频检测", (st2.state_calls or 0) >= 8)
+end
+
+-- 23. 内嵌 helper 的 harvest/claim/operate 复用单例回调，避免反复分配 xLua 委托闭包
+do
+  local f = assert(io.open(path, "r"))
+  local src = f:read("*a")
+  f:close()
+  local helper = assert(src:match("local GAME_HELPER_SRC = %[%[(.-)%]%]"))
+  local net_cbs, act_cbs = {}, {}
+  local old_cs, old_home = _G.CS, _G.L_HomeStore
+  local auto_obj = {
+    rewards = { Count = 1 },
+    harvestPetGuid = 0,
+    Req_GetReward = function(_, cb) act_cbs[#act_cbs + 1] = cb end,
+    Req_OperateSeed = function(_, _, _, _, _, cb) net_cbs[#net_cbs + 1] = cb end,
+  }
+  local fh_build = {
+    guid = 6672,
+    auto = auto_obj,
+    IsFieldHouseBuild = function() return true end,
+  }
+  local crop_build = {
+    guid = 9001,
+    crop = {
+      Req_Harvest = function(_, cb) net_cbs[#net_cbs + 1] = cb end,
+    },
+  }
+  local builds = { fh_build, crop_build }
+  local dict = {
+    GetEnumerator = function()
+      local i = 0
+      local enum = {}
+      function enum:MoveNext()
+        i = i + 1
+        if builds[i] then
+          self.Current = { Value = builds[i] }
+          return true
+        end
+        return false
+      end
+      function enum:Dispose() end
+      return enum
+    end,
+  }
+  _G.L_HomeStore = {
+    getCsHomeStore = function()
+      return { GetBuildDatas = function() return dict end }
+    end,
+  }
+  _G.CS = {
+    Azur = { Gameplay = { Core = { Net = {
+      OnNetMsgCallback = function(fn) return { kind = "net", fn = fn } end,
+    } } } },
+    Protocal = { Cs = { HomeOperateAutoWorkType = { HoawtAdd = 1, HoawtDel = 2 } } },
+    System = { Action = function(fn) return { kind = "act", fn = fn } end },
+  }
+  package.loaded["__kogyoku_seedkeeper"] = nil
+  assert(load(helper, "seedkeeper-cb-test"))()
+  local h = assert(package.loaded["__kogyoku_seedkeeper"])
+  assert(h.harvest(9001) == "1" and h.harvest(9001) == "1")
+  assert(h.claim() == "1" and h.claim() == "1")
+  assert(h.operate(1, 310001, 1, 0) == "1" and h.operate(2, 310001, 1, 100) == "1")
+  package.loaded["__kogyoku_seedkeeper"] = nil
+  _G.CS, _G.L_HomeStore = old_cs, old_home
+  check("claim 复用同一 System.Action 单例",
+    #act_cbs == 2 and act_cbs[1] ~= nil and act_cbs[1] == act_cbs[2])
+  check("harvest/operate 复用同一 OnNetMsgCallback 单例",
+    #net_cbs == 4 and net_cbs[1] ~= nil and net_cbs[1] == net_cbs[2]
+    and net_cbs[2] == net_cbs[3] and net_cbs[3] == net_cbs[4])
 end
 
 if failed > 0 then

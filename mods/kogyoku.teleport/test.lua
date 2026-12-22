@@ -58,6 +58,11 @@ local function new_env(opts)
     if expr == "tp_cancel()" then state.canceled = true; state.ticks_left = 0; return "ok" end
     if expr == "lock_owner()" then return state.lock_owner end
     if expr == "cross_cancel()" then state.cross_canceled = true; return "ok" end
+    local cleanup_arg = expr:match("^cleanup_assets%(([^%)]*)%)$")
+    if cleanup_arg ~= nil then
+      state.cleanup_calls = (state.cleanup_calls or 0) + 1
+      return "ok"
+    end
     local req_map = expr:match("^request_transfer%((%d+)%)$")
     if req_map then
       state.cross_requests = state.cross_requests or {}
@@ -167,13 +172,14 @@ local function new_env(opts)
       if method == "MoveNext" and type(obj) == "table" and obj.MoveNext then return obj:MoveNext() end
       if method == "get_Current" and type(obj) == "table" and obj.get_Current then return obj:get_Current() end
       if method == "DoString" then
+        state.do_string_calls = (state.do_string_calls or 0) + 1
         local code = tostring(arg1 or "")
-        if code:find('M and M._ver == 2', 1, true) then
-          return { state.helper_loaded and "1" or "0" }
-        end
         if code:find('package.loaded["__kogyoku_teleport"] = M', 1, true) then
           state.helper_loaded = true
           return { "ok" }
+        end
+        if code:find('__KOGYOKU_TELEPORT_RELOAD__', 1, true) and not state.helper_loaded then
+          return { "__KOGYOKU_TELEPORT_RELOAD__" }
         end
         local expr = code:match("return M%.(.+)$")
         if expr then return { handle_expr(expr) } end
@@ -185,7 +191,10 @@ local function new_env(opts)
   local ctx
   ctx = {
     game = g,
-    world_ready = function() return not state.not_ready end,
+    world_ready = function()
+      state.world_ready_calls = (state.world_ready_calls or 0) + 1
+      return not state.not_ready
+    end,
     key_down = function(vk) return state.keys[vk] == true end,
     setting = function(key, default)
       if settings[key] == nil then return default end
@@ -538,6 +547,25 @@ tick(ctx16, 2)
 check("停用前传送在途并持锁", #st16.tp_calls == 1 and st16.lock_owner == "kogyoku.teleport")
 mod.on_stop(ctx16)
 check("停用时取消传送并释放锁", st16.canceled == true and st16.lock_owner == "")
+
+-- 15. 空闲 60 帧（约 1 秒）节流：避免每帧触发 DoString 与 world_ready IL2CPP 句柄分配
+local ctx20, st20 = new_env()
+mod.on_start(ctx20)
+for _ = 1, 60 do mod.on_tick(ctx20, 0.016) end
+check("空闲 60 帧 DoString 次数受控", (st20.do_string_calls or 0) <= 10)
+check("空闲 60 帧 world_ready 次数受控", (st20.world_ready_calls or 0) <= 5)
+
+-- 16. 累计 8 次传送后自动触发一次轻量资源卸载
+local ctx21, st21, set21 = new_env({ settings = { x = "12", y = "34", z = "-56" } })
+mod.on_start(ctx21)
+tick(ctx21, 1)
+for i = 1, 8 do
+  set21.action = "tp_coords"
+  set21.revision = "rev-clean-" .. i
+  tick(ctx21, 1) -- 启动传送
+  tick(ctx21, 1) -- tp_tick -> done
+end
+check("累计 8 次传送触发 cleanup_assets", (st21.cleanup_calls or 0) == 1)
 
 if failed > 0 then
   error(failed .. " 项失败")

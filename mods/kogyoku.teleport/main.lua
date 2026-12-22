@@ -11,9 +11,14 @@ local MAX_POINTS = 200
 local NAME_MAX = 32
 local RESULT_SECONDS = 5.0
 local CROSS_SETTLE_SECONDS = 1.5
-local WORLD_GAP = 0.2
-local TRACKED_GAP = 1.0
-local OPTS_GAP = 0.25
+local WORLD_GAP = 1.0
+local TRACKED_GAP = 2.0
+local OPTS_GAP = 1.0
+local REVISION_GAP = 0.1
+local READY_GAP = 0.5
+local CLEANUP_EVERY_TPS = 8
+local BRIDGE_VER = 3
+local RELOAD_SENTINEL = "__KOGYOKU_TELEPORT_RELOAD__"
 local TRACK_READ_FRAMES = 12
 local TRACK_VALID_STREAK = 2
 local TRACK_GRACE_FRAMES = 3
@@ -28,6 +33,10 @@ local tracked_preview = nil
 local tracked_next = 0
 local opts = nil
 local opts_next = 0
+local rev_next = 0
+local ready_next = 0
+local cached_world_ready = false
+local tp_since_cleanup = 0
 local last_revision = ""
 local last_key = { tracked = false, special = false, selected = false }
 local last_left_down = false
@@ -65,12 +74,7 @@ local function lua_exec(g, code)
   return val
 end
 
-local function ensure_bridge(g)
-  if helper_ready then
-    local chk = lua_exec(g, 'local M=package.loaded["__kogyoku_teleport"]; return (M and M._ver == 2) and "1" or "0"')
-    if chk == "1" then return true end
-    helper_ready = false
-  end
+local function install_bridge(g)
   local res = lua_exec(g, BRIDGE_SRC)
   if res == "ok" then
     helper_ready = true
@@ -80,9 +84,26 @@ local function ensure_bridge(g)
   return false
 end
 
+local function ensure_bridge(g)
+  if helper_ready then return true end
+  return install_bridge(g)
+end
+
+-- 单次 DoString 调用桥接函数，仅在游戏重载或版本升级时重装，避免空闲每帧(60FPS)反复发 DoString。
 local function call_bridge(g, expr)
-  if not ensure_bridge(g) then return nil end
-  return lua_exec(g, 'local M=package.loaded["__kogyoku_teleport"]; if not M then return "" end; return M.' .. expr)
+  if not helper_ready and not install_bridge(g) then return nil end
+  local code = 'local M=package.loaded["__kogyoku_teleport"]; if not M or M._ver~=' .. BRIDGE_VER .. ' then return "' .. RELOAD_SENTINEL .. '" end; return M.' .. expr
+  local res = lua_exec(g, code)
+  if res == RELOAD_SENTINEL then
+    helper_ready = false
+    if install_bridge(g) then
+      res = lua_exec(g, code)
+    else
+      return nil
+    end
+  end
+  if res == RELOAD_SENTINEL then return nil end
+  return res
 end
 
 -- 通过宿主反射适配器直接调用 pageCommonTip 的 OnClick_Confirm（与外部插件同款生效路径）。
@@ -642,6 +663,14 @@ local function drive_tp(ctx, g)
     refresh_world(g, true)
     log(ctx, string.format("传送完成回读: 地图=%d 位置=(%.2f,%.2f,%.2f)", world.wid, world.x, world.y, world.z))
     set_result("已传送至" .. label, RESULT_SECONDS + 3)
+    tp_since_cleanup = tp_since_cleanup + 1
+    if tp_since_cleanup >= CLEANUP_EVERY_TPS then
+      local cres = call_bridge(g, "cleanup_assets(false)")
+      if cres == "started" then
+        log(ctx, string.format("资源回收 · 已触发异步卸载未使用流式资产（累计传送 %d 次）", tp_since_cleanup))
+        tp_since_cleanup = 0
+      end
+    end
   elseif res == "idle" then
     lock_release(g)
     set_result("传送已中断")
@@ -1251,6 +1280,10 @@ function mod.on_start(ctx)
   tracked_next = 0
   opts = load_opts(ctx)
   opts_next = 0
+  rev_next = 0
+  ready_next = 0
+  cached_world_ready = false
+  tp_since_cleanup = 0
   last_revision = tostring(ctx.setting("revision", "") or "")
   last_key = { tracked = false, special = false, selected = false }
   last_left_down = false
@@ -1276,19 +1309,25 @@ function mod.on_tick(ctx, dt)
     opts_next = clock + OPTS_GAP
   end
 
-  -- 动作（revision 变化才读取 action）
+  -- 动作（按 0.1s 节流检查 revision，变化才读取 action，避免每帧 60 次读盘 INI）
   local pending_action = nil
-  local rev = tostring(ctx.setting("revision", "") or "")
-  if rev ~= "" and rev ~= last_revision then
-    last_revision = rev
-    pending_action = tostring(ctx.setting("action", "") or "")
+  if clock + 1e-6 >= rev_next then
+    rev_next = clock + REVISION_GAP
+    local rev = tostring(ctx.setting("revision", "") or "")
+    if rev ~= "" and rev ~= last_revision then
+      last_revision = rev
+      pending_action = tostring(ctx.setting("action", "") or "")
+    end
   end
 
   -- 热键按下沿
   local edges = {}
+  local any_edge = false
   for name, hk in pairs(opts) do
     local down = hotkey_down(ctx, hk)
-    edges[name] = down and not last_key[name]
+    local pressed = down and not last_key[name]
+    edges[name] = pressed
+    if pressed then any_edge = true end
     last_key[name] = down
   end
 
@@ -1297,6 +1336,8 @@ function mod.on_tick(ctx, dt)
   local left_now = can_key and ctx.key_down(0x01) == true
   local left_edge = left_now and not last_left_down
   last_left_down = left_now
+  local alt_left_edge = left_edge and can_key and ctx.key_down(0x12) == true
+    and ctx.key_down(0x11) ~= true and ctx.key_down(0x10) ~= true
 
   if tele.active then
     drive_active(ctx, g)
@@ -1304,7 +1345,12 @@ function mod.on_tick(ctx, dt)
     return
   end
 
-  if not ctx.world_ready() then
+  -- 节流检查 world_ready（待机每 0.5s；有动作/热键/Alt+点击时立即校验）
+  if pending_action ~= nil or any_edge or alt_left_edge or clock >= ready_next then
+    cached_world_ready = ctx.world_ready() == true
+    ready_next = clock + READY_GAP
+  end
+  if not cached_world_ready then
     world.valid = false
     world.wid = 0
     world.loading = false
@@ -1342,13 +1388,11 @@ function mod.on_tick(ctx, dt)
     handle_action(ctx, g, pending_action)
   end
 
-  if not tele.active then
+  if not tele.active and any_edge then
     handle_hotkeys(ctx, g, edges)
   end
 
-  if not tele.active and left_edge and cfg_bool(ctx, "alt_click_map", true)
-    and can_key and ctx.key_down(0x12) == true
-    and ctx.key_down(0x11) ~= true and ctx.key_down(0x10) ~= true then
+  if not tele.active and alt_left_edge and cfg_bool(ctx, "alt_click_map", true) then
     handle_map_click(ctx, g)
   end
 
