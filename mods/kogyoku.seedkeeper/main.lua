@@ -596,7 +596,8 @@ local last_state_write_at = -STATE_WRITE_GAP
 local pending = nil
 local harvest_due = {}
 local topup_due = {}
-local last_claim_at = -CLAIM_COOLDOWN
+local last_harvest_at = -1e9
+local last_claim_at = -1e9
 local state = nil
 local rules = nil
 local last_error = ""
@@ -634,6 +635,14 @@ local function cfg_text(ctx, key, def)
   return tostring(v)
 end
 
+local function cfg_num(ctx, key, def, lo, hi)
+  local v = tonumber(ctx.setting(key, def))
+  if v == nil then v = def end
+  if lo ~= nil and v < lo then v = lo end
+  if hi ~= nil and v > hi then v = hi end
+  return math.floor(v)
+end
+
 local function split_tokens(raw)
   local out = {}
   -- 先把中文逗号/分号与竖线统一成 ASCII 逗号，避免多字节字符放进 Lua 字符集时按字节误拆。
@@ -665,6 +674,8 @@ local function parse_rules(ctx)
     star_priority = parse_star_priority(ctx),
     auto_harvest = cfg_bool(ctx, "auto_harvest", true),
     auto_claim = cfg_bool(ctx, "auto_claim", true),
+    harvest_interval = cfg_num(ctx, "harvest_interval_sec", 0, 0, 3600),
+    claim_interval = cfg_num(ctx, "claim_interval_sec", 0, 0, 3600),
   }
 end
 
@@ -1220,21 +1231,42 @@ local function send_action(ctx, g, action)
   return false
 end
 
+local function effective_claim_cooldown()
+  local iv = (rules and rules.claim_interval) or 0
+  if iv > CLAIM_COOLDOWN then return iv end
+  return CLAIM_COOLDOWN
+end
+
+local function harvest_interval_remaining()
+  local iv = (rules and rules.harvest_interval) or 0
+  if iv <= 0 then return 0 end
+  local rem = (last_harvest_at + iv) - now
+  if rem > 0 then return rem end
+  return 0
+end
+
+local function claim_interval_remaining(urgent)
+  local cd = urgent and CLAIM_COOLDOWN or effective_claim_cooldown()
+  local rem = (last_claim_at + cd) - now
+  if rem > 0 then return rem end
+  return 0
+end
+
 local function choose_action(ctx, st, plan)
   if now < retry_at then return nil end
-  -- 1. 尚无目标种子但有待领取暂存奖励时，先领暂存再决定是否动仓，避免空跑清仓再回填。
-  if not plan.has_target and rules.auto_claim and st.rewards > 0 and now - last_claim_at >= CLAIM_COOLDOWN then
+  -- 1. 尚无目标种子但有待领取暂存奖励时，先领暂存再决定是否动仓，避免空跑清仓再回填（缺种紧急场景不受长间隔阻塞）。
+  if not plan.has_target and rules.auto_claim and st.rewards > 0 and claim_interval_remaining(true) <= 0 then
     return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
   end
   -- 2. 种子仓库清理/补入/排序优先级最高，避免错误种子被种下。
   local wh = next_warehouse_action(st, plan)
   if wh then return wh end
-  -- 3. 暂存奖励里有收获产物/种子时及时领取。
-  if rules.auto_claim and st.rewards > 0 and now - last_claim_at >= CLAIM_COOLDOWN then
+  -- 3. 暂存奖励里有收获产物/种子时按配置间隔领取。
+  if rules.auto_claim and st.rewards > 0 and claim_interval_remaining(false) <= 0 then
     return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
   end
-  -- 4. 自动收获成熟作物（多块同时成熟时走批量收获协议一次收完，大幅减少发包次数）。
-  if rules.auto_harvest and #st.mature > 0 then
+  -- 4. 自动收获成熟作物（配置了收获间隔时攒批到点用批量收获协议一次收完，大幅减少经验弹窗刷屏）。
+  if rules.auto_harvest and #st.mature > 0 and harvest_interval_remaining() <= 0 then
     local ready = {}
     for _, guid in ipairs(st.mature) do
       local due = harvest_due[guid] or 0
@@ -1269,8 +1301,22 @@ local function status_text(st, plan, action_text)
     mode_text = "空闲"
   end
   local text = string.format("%s · 种子仓 %d/%d", mode_text, #st.warehouse, st.max_slots)
-  if st.rewards > 0 then text = text .. string.format(" · 暂存 %d 项", st.rewards) end
-  if #st.mature > 0 then text = text .. string.format(" · 待收获 %d", #st.mature) end
+  if st.rewards > 0 then
+    local c_rem = rules and rules.auto_claim and claim_interval_remaining(not plan.has_target) or 0
+    if c_rem >= 1 and (rules and (rules.claim_interval or 0) > 0) then
+      text = text .. string.format(" · 暂存 %d 项（%ds后领）", st.rewards, math.ceil(c_rem))
+    else
+      text = text .. string.format(" · 暂存 %d 项", st.rewards)
+    end
+  end
+  if #st.mature > 0 then
+    local h_rem = rules and rules.auto_harvest and harvest_interval_remaining() or 0
+    if h_rem >= 1 and (rules and (rules.harvest_interval or 0) > 0) then
+      text = text .. string.format(" · 待收获 %d（%ds后收）", #st.mature, math.ceil(h_rem))
+    else
+      text = text .. string.format(" · 待收获 %d", #st.mature)
+    end
+  end
   if action_text and action_text ~= "" then text = text .. " · " .. action_text end
   if now < retry_at and last_error ~= "" then text = text .. " · 重试中" end
   return text
@@ -1292,7 +1338,8 @@ function mod.on_start(ctx)
   pending = nil
   harvest_due = {}
   topup_due = {}
-  last_claim_at = -CLAIM_COOLDOWN
+  last_harvest_at = -1e9
+  last_claim_at = -1e9
   state = nil
   rules = parse_rules(ctx)
   last_error = ""
@@ -1343,10 +1390,12 @@ local function tick_body(ctx, step)
     if pending_resolved() then
       if pending.kind == "harvest" then
         harvest_due[pending.guid] = now + HARVEST_COOLDOWN
+        last_harvest_at = now
       elseif pending.kind == "harvest_list" then
         for _, guid in ipairs(pending.guids or {}) do
           harvest_due[guid] = now + HARVEST_COOLDOWN
         end
+        last_harvest_at = now
       elseif pending.kind == "claim" then
         last_claim_at = now
       elseif pending.kind == "add" and pending.key then
@@ -1357,10 +1406,12 @@ local function tick_body(ctx, step)
     elseif now >= pending.deadline then
       if pending.kind == "harvest" then
         harvest_due[pending.guid or 0] = now + HARVEST_COOLDOWN
+        last_harvest_at = now
       elseif pending.kind == "harvest_list" then
         for _, guid in ipairs(pending.guids or {}) do
           harvest_due[guid] = now + HARVEST_COOLDOWN
         end
+        last_harvest_at = now
       elseif pending.kind == "claim" then
         last_claim_at = now
       elseif pending.kind == "add" and pending.key then
@@ -1418,9 +1469,11 @@ local function tick_body(ctx, step)
   local text = status_text(state, plan, nil)
   write_runtime_state(ctx, { mode = plan.mode, text = text })
   report(ctx, text)
-  -- 空闲稳态自适应降频：无在途操作、无成熟/暂存、无待发动作、且 6 秒内无作物即将成熟时退避到 2.5s，减少游戏 GC 压力。
-  local busy = pending ~= nil or action ~= nil or state.rewards > 0 or #state.mature > 0 or now < retry_at
-  if not busy and (state.server_now or 0) > 0 and state.crops then
+  -- 空闲稳态自适应降频：无在途操作、无待立即执行的收获/领奖/重排、且 6 秒内无作物即将成熟（且未处于长间隔等待）时退避到 2.5s，减少游戏 GC 压力。
+  local harvest_waiting = rules.auto_harvest and #state.mature > 0 and harvest_interval_remaining() <= 0
+  local claim_waiting = rules.auto_claim and state.rewards > 0 and claim_interval_remaining(not plan.has_target) <= 0
+  local busy = pending ~= nil or action ~= nil or harvest_waiting or claim_waiting or now < retry_at
+  if not busy and rules.auto_harvest and harvest_interval_remaining() <= IMMINENT_MATURE_SEC and (state.server_now or 0) > 0 and state.crops then
     for _, c in ipairs(state.crops) do
       local fin = c.finish_time or 0
       local rem = fin - state.server_now

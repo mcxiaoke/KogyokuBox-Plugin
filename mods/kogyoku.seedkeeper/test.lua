@@ -41,6 +41,8 @@ local function new_env(opts)
     star_priority = opts.star_priority,
     auto_harvest = opts.auto_harvest,
     auto_claim = opts.auto_claim,
+    harvest_interval_sec = opts.harvest_interval_sec,
+    claim_interval_sec = opts.claim_interval_sec,
   }
   local state = {
     helper_loaded = false,
@@ -959,6 +961,64 @@ do
   ticks(ctx, 8.0)
   check("新槽入仓被拒后自动冷却并继续把在仓目标排到最前",
     st.warehouse[1] and st.warehouse[1].id == 310016 and st.warehouse[2] and st.warehouse[2].id == 310006)
+end
+
+-- 28. 收获作物间隔：首次立即收获，冷却期间陆续成熟的田地攒批不收，到点走 harvest_list 一包全收
+do
+  local ctx, st = new_env({
+    target_crops = "1",
+    warehouse = { { 310005, 10, 2001 } },
+    mature = { 9101 },
+    auto_harvest = true,
+    auto_claim = false,
+    harvest_interval_sec = 30,
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 2.0)
+  check("配置收获间隔后首次成熟仍立即收获", st.calls.harvest == 1 and not st.mature[9101])
+  -- 冷却期内陆续熟两块田：应攒住不收且状态提示倒计时
+  st.mature[9102] = true
+  st.mature[9103] = true
+  ticks(ctx, 10.0)
+  check("收获冷却期内不重复发包且显示倒计时",
+    st.calls.harvest == 1 and st.mature[9102] and st.mature[9103]
+    and type(st.last_status) == "string" and st.last_status:find("后收", 1, true) ~= nil)
+  -- 满 30 秒后一次性批量收获两块田
+  ticks(ctx, 25.0)
+  check("收获冷却到期后走批量收获一次全收完",
+    st.calls.harvest == 2 and (st.calls.harvest_list or 0) == 1
+    and not st.mature[9102] and not st.mature[9103])
+end
+
+-- 29. 领取暂存间隔：有目标种子时按配置间隔节流，目标种子耗尽缺种时提前领取补仓
+do
+  local ctx, st = new_env({
+    target_crops = "1",
+    warehouse = { { 310005, 10, 2001 } },
+    rewards = 2,
+    auto_harvest = false,
+    auto_claim = true,
+    claim_interval_sec = 40,
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 2.0)
+  check("配置领奖间隔后首次暂存仍立即领取", st.calls.claim == 1 and st.rewards == 0)
+  -- 目标种子充足时新产生的暂存应按 40 秒冷却等待
+  st.rewards = 3
+  ticks(ctx, 10.0)
+  check("领奖冷却期内目标充足时不提前领且显示倒计时",
+    st.calls.claim == 1 and st.rewards == 3
+    and type(st.last_status) == "string" and st.last_status:find("后领", 1, true) ~= nil)
+  -- 满 40 秒后正常领取
+  ticks(ctx, 35.0)
+  check("领奖冷却到期后自动领取暂存", st.calls.claim == 2 and st.rewards == 0)
+  -- 刚领完不久，目标种子被消耗光（仓库和背包均无目标），应无视 40 秒长间隔提前领取补种
+  st.warehouse = {}
+  st.rewards = 1
+  st.daily_claim_target = 310005
+  ticks(ctx, 4.0)
+  check("目标种子耗尽缺种时跳过长间隔提前领取并补入种子仓",
+    st.calls.claim == 3 and st.rewards == 0 and #st.warehouse == 1 and st.warehouse[1].id == 310005)
 end
 
 if failed > 0 then

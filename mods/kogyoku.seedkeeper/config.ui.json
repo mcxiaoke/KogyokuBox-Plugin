@@ -70,12 +70,34 @@
       "default": true
     },
     {
+      "key": "harvest_interval_sec",
+      "type": "integer",
+      "group": "收获与领取",
+      "label": "收获作物间隔（秒）",
+      "description": "每次收获后间隔多少秒再批量收获新成熟作物，可攒批一包收减少频繁弹出「家园等级经验+」；填 0 表示成熟即收。",
+      "default": 0,
+      "min": 0,
+      "max": 3600,
+      "when": { "auto_harvest": ["true"] }
+    },
+    {
       "key": "auto_claim",
       "type": "checkbox",
       "group": "收获与领取",
       "label": "自动领取耕作小屋暂存奖励",
       "description": "自动领取小屋暂存的作物与种子，回背包后再补入种子仓。",
       "default": true
+    },
+    {
+      "key": "claim_interval_sec",
+      "type": "integer",
+      "group": "收获与领取",
+      "label": "领取暂存间隔（秒）",
+      "description": "每次领取后间隔多少秒再领下一次暂存奖励，减少大世界频繁弹窗；填 0 表示即时领取。目标种子耗尽缺种时会提前领取补仓。",
+      "default": 0,
+      "min": 0,
+      "max": 3600,
+      "when": { "auto_claim": ["true"] }
     }
   ]
 }
