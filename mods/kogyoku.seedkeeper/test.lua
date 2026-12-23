@@ -59,6 +59,8 @@ local function new_env(opts)
     budget_errors = 0,
     harvest_guid = opts.harvest_guid or 9001,
     daily_claim_target = opts.claim_target,
+    deny_add_ids = opts.deny_add_ids,
+    net_code = opts.net_code or 0,
   }
   if opts.warehouse then
     for _, e in ipairs(opts.warehouse) do
@@ -134,8 +136,11 @@ local function new_env(opts)
           state.helper_loaded = true
           return { "ok" }
         end
-        if code:find('M._ver == 10', 1, true) or code:find('M._ver == 9', 1, true) or code:find('M._ver == 8', 1, true) or code:find('M._ver == 7', 1, true) or code:find('M._ver == 6', 1, true) then
+        if code:find('M._ver == 11', 1, true) or code:find('M._ver == 10', 1, true) or code:find('M._ver == 9', 1, true) or code:find('M._ver == 8', 1, true) or code:find('M._ver == 7', 1, true) or code:find('M._ver == 6', 1, true) then
           return { state.helper_loaded and "1" or "0" }
+        end
+        if code:find("M.net_status()", 1, true) then
+          return { "1|" .. tostring(state.net_code or 0) }
         end
         if code:find("M.state()", 1, true) then
           state.state_calls = (state.state_calls or 0) + 1
@@ -183,6 +188,10 @@ local function new_env(opts)
             if state.fail_add then return { "0|mock-add-fail" } end
             if guid > 0 and state.reject_topup_guids and state.reject_topup_guids[guid] then
               -- 模拟单格堆叠到上限时服务端静默拒收（发包成功但仓库不变）。
+              return { "1" }
+            end
+            if guid == 0 and state.deny_add_ids and state.deny_add_ids[item] then
+              -- 模拟新槽入仓被服务端静默拒收（发包成功但仓库不变）。
               return { "1" }
             end
             if (state.bag[item] or 0) < num then return { "0|bag-short" } end
@@ -903,7 +912,7 @@ do
     and sent[1].pid == 6117 and sent[1].isMask == false and sent[1].req.buildGuid == 9001 and sent[1].req.isPet == true
     and sent[2].pid == 6119 and sent[2].isMask == false and sent[2].req.buildGuids.Length == 3 and sent[2].req.buildGuids[2] == 9003
     and sent[3].pid == 6157 and sent[3].isMask == false and sent[3].req.u32 == 6672
-    and sent[4].pid == 6154 and sent[4].isMask == false and sent[4].req.operateType == 1 and sent[4].req.seed.itemid == 310001
+    and sent[4].pid == 6154 and sent[4].isMask == false and sent[4].req.operateType == 1 and sent[4].req.seed.itemid == 310001 and sent[4].req.seed.itemtype == 3
     and sent[5].pid == 6155 and sent[5].isMask == false and sent[5].req.guid == 101 and sent[5].req.targetGuid == 102)
 end
 
@@ -935,6 +944,21 @@ do
     type(st.last_log) == "string" and st.last_log:find("静默无遮罩发包回退", 1, true) ~= nil
     and st.last_log:find("proto-changed", 1, true) ~= nil
     and #st.warehouse == 1 and st.warehouse[1].id == 310005)
+end
+
+-- 27. 单种新槽种子入仓超时/被拒时进入冷却退避，不阻塞仓库里其他目标种子的槽位排序
+do
+  local ctx, st = new_env({
+    target_crops = "1,4",
+    fallback_crops = "2",
+    warehouse = { { 310006, 50, 2001 }, { 310016, 20, 2002 } }, -- 1号位兜底，2号位目标土豆
+    bag = { [310001] = 10 }, -- 目标1在背包里，模拟服务端拒收入仓
+    deny_add_ids = { [310001] = true },
+  })
+  mod.on_start(ctx)
+  ticks(ctx, 8.0)
+  check("新槽入仓被拒后自动冷却并继续把在仓目标排到最前",
+    st.warehouse[1] and st.warehouse[1].id == 310016 and st.warehouse[2] and st.warehouse[2].id == 310006)
 end
 
 if failed > 0 then

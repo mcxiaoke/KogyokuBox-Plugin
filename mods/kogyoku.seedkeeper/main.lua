@@ -7,7 +7,7 @@ local mod = { manages_status = true }
 local TICK_GAP = 0.5
 local IDLE_TICK_GAP = 2.5
 local IMMINENT_MATURE_SEC = 6
-local HELPER_VER = 10
+local HELPER_VER = 11
 local RELOAD_SENTINEL = "__KOGYOKU_SEEDKEEPER_RELOAD__"
 local RULES_GAP = 2.0
 local STATE_WRITE_GAP = 1.0
@@ -322,17 +322,26 @@ end
 
 local noop_net_cb = nil
 local noop_action_cb = nil
+local last_net_code = 0
+local last_net_seq = 0
 
 local function make_callback()
   if noop_net_cb ~= nil then return noop_net_cb end
   local ok, cb = pcall(function()
-    return CS.Azur.Gameplay.Core.Net.OnNetMsgCallback(function(_code, _msg) end)
+    return CS.Azur.Gameplay.Core.Net.OnNetMsgCallback(function(code, _msg)
+      last_net_code = tonumber(code) or 0
+      last_net_seq = last_net_seq + 1
+    end)
   end)
   if ok and cb ~= nil then
     noop_net_cb = cb
     return cb
   end
   return nil
+end
+
+function M.net_status()
+  return string.format("%d|%d", last_net_seq, last_net_code)
 end
 
 local function make_action_callback()
@@ -499,6 +508,14 @@ function M.operate(op, itemId, itemNum, guid)
       req.operateType = op_num
       req.buildGuid = fh_guid
       local item = CS.Protocal.Cs.CommonItem()
+      local item_type = 3
+      pcall(function()
+        if type(L_Const) == "table" and type(L_Const.resType) == "table" then
+          local t = tonumber(L_Const.resType.commonItem)
+          if t and t > 0 then item_type = t end
+        end
+      end)
+      item.itemtype = item_type
       item.itemid = tonumber(itemId) or 0
       item.itemnum = tonumber(itemNum) or 0
       item.guid = tonumber(guid) or 0
@@ -559,7 +576,7 @@ function M.exchange(guid1, guid2)
   return fallback_reply("exchange")
 end
 
-M._ver = 10
+M._ver = 11
 package.loaded["__kogyoku_seedkeeper"] = M
 return "ok"
 ]]
@@ -984,11 +1001,19 @@ local function next_warehouse_action(st, plan)
     if not wh_by_id[id] then
       local bag = st.bag_by_id[id]
       if bag and bag.num > 0 then
-        return {
-          kind = "add", key = "add:" .. tostring(id) .. ":0",
-          item_id = id, item_num = bag.num, guid = 0,
-          text = string.format("补入种子 %s ×%d", bag.name ~= "" and bag.name or tostring(id), bag.num),
-        }
+        local key = "add:" .. tostring(id) .. ":0"
+        local cd = topup_due[key]
+        if cd and cd.bag_num ~= nil and bag.num ~= cd.bag_num then
+          topup_due[key] = nil
+          cd = nil
+        end
+        if not cd or now >= cd.until_at then
+          return {
+            kind = "add", key = key,
+            item_id = id, item_num = bag.num, guid = 0, bag_num = bag.num,
+            text = string.format("补入种子 %s ×%d", bag.name ~= "" and bag.name or tostring(id), bag.num),
+          }
+        end
       end
     end
   end
@@ -1012,17 +1037,22 @@ local function next_warehouse_action(st, plan)
       end
     end
   end
-  -- 集合一致后检查前 sort_count 个槽位顺序（目标混编时只把目标排到最前，不重排后方保留兜底）。
+  -- 集合一致后检查前 sort_count 个槽位顺序（目标混编时只把已在仓库里的目标按优先级排到最前，
+  -- 不重排后方保留兜底，也不因个别新槽种子暂时入仓冷却而阻塞已在仓目标排序）。
   local sort_count = plan.sort_count or #plan.desired_ids
-  if sort_count > 0 and #st.warehouse >= sort_count then
+  if sort_count > 0 and #st.warehouse > 1 then
+    local present_targets = {}
     for i = 1, sort_count do
       local want = plan.desired_ids[i]
+      if want and wh_by_id[want] then
+        present_targets[#present_targets + 1] = want
+      end
+    end
+    for i = 1, #present_targets do
+      local want = present_targets[i]
       local cur = st.warehouse[i]
       if cur and cur.id ~= want then
-        local target = nil
-        for j = 1, #st.warehouse do
-          if st.warehouse[j].id == want then target = st.warehouse[j]; break end
-        end
+        local target = wh_by_id[want]
         if target and cur.guid ~= target.guid then
           return {
             kind = "exchange", key = "ex:" .. tostring(cur.guid) .. ":" .. tostring(target.guid),
@@ -1177,8 +1207,12 @@ local function send_action(ctx, g, action)
     return true
   end
   pending = nil
-  if action.kind == "add" and (tonumber(action.guid) or 0) > 0 and action.key then
-    topup_due[action.key] = { until_at = now + TOPUP_FAIL_COOLDOWN, slot_num = action.slot_num or 0 }
+  if action.kind == "add" and action.key then
+    topup_due[action.key] = {
+      until_at = now + TOPUP_FAIL_COOLDOWN,
+      slot_num = action.slot_num or 0,
+      bag_num = action.bag_num,
+    }
   end
   local msg = tostring(res or "helper nil")
   log_error(ctx, string.format("操作失败[%s]：%s", action.text or action.kind, msg))
@@ -1329,10 +1363,21 @@ local function tick_body(ctx, step)
         end
       elseif pending.kind == "claim" then
         last_claim_at = now
-      elseif pending.kind == "add" and (tonumber(pending.guid) or 0) > 0 and pending.key then
-        topup_due[pending.key] = { until_at = now + TOPUP_FAIL_COOLDOWN, slot_num = pending.slot_num or 0 }
+      elseif pending.kind == "add" and pending.key then
+        topup_due[pending.key] = {
+          until_at = now + TOPUP_FAIL_COOLDOWN,
+          slot_num = pending.slot_num or 0,
+          bag_num = pending.bag_num,
+        }
       end
-      log_error(ctx, string.format("操作超时[%s]，稍后重试", pending.text or pending.kind))
+      local code_note = ""
+      local ns = call_helper(g, "net_status()")
+      if type(ns) == "string" then
+        local _, code_s = ns:match("^(%d+)|(-?%d+)$")
+        local code_n = tonumber(code_s) or 0
+        if code_n ~= 0 then code_note = string.format("（服务端返回 code=%d）", code_n) end
+      end
+      log_error(ctx, string.format("操作超时[%s]%s，稍后重试", pending.text or pending.kind, code_note))
       pending = nil
       retry_at = now + FAIL_RETRY
     else
