@@ -869,7 +869,7 @@ local function priority_less(a, b, low_first)
   return a.id < b.id
 end
 
-local function build_plan(st, rules)
+local function build_plan(st, rules, wait_claim)
   local types = collect_types(st)
   local target_list, fallback_list = {}, {}
   for _, rec in pairs(types) do
@@ -945,7 +945,7 @@ local function build_plan(st, rules)
     }
   end
 
-  if st.rewards > 0 then
+  if st.rewards > 0 and (not rules.auto_claim or wait_claim ~= false) then
     mode = "target"
     if rules.auto_claim then
       -- 即将先领取暂存奖励：暂不清空已在仓库里的兜底，待领完确认是否真的掉了目标种子再调仓。
@@ -1245,24 +1245,29 @@ local function harvest_interval_remaining()
   return 0
 end
 
-local function claim_interval_remaining(urgent)
-  local cd = urgent and CLAIM_COOLDOWN or effective_claim_cooldown()
+local function claim_interval_remaining()
+  local cd = effective_claim_cooldown()
   local rem = (last_claim_at + cd) - now
   if rem > 0 then return rem end
   return 0
 end
 
+local function should_wait_claim_before_fallback()
+  return claim_interval_remaining() <= CLAIM_COOLDOWN
+end
+
 local function choose_action(ctx, st, plan)
   if now < retry_at then return nil end
-  -- 1. 尚无目标种子但有待领取暂存奖励时，先领暂存再决定是否动仓，避免空跑清仓再回填（缺种紧急场景不受长间隔阻塞）。
-  if not plan.has_target and rules.auto_claim and st.rewards > 0 and claim_interval_remaining(true) <= 0 then
+  -- 1. 尚无目标种子且暂存领奖冷却已到时，先领暂存再决定是否动仓，避免空跑清仓再回填；
+  --    若配置了领取暂存间隔且尚在冷却期内，严格遵守间隔，不提前领奖弹经验。
+  if not plan.has_target and rules.auto_claim and st.rewards > 0 and claim_interval_remaining() <= 0 then
     return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
   end
   -- 2. 种子仓库清理/补入/排序优先级最高，避免错误种子被种下。
   local wh = next_warehouse_action(st, plan)
   if wh then return wh end
   -- 3. 暂存奖励里有收获产物/种子时按配置间隔领取。
-  if rules.auto_claim and st.rewards > 0 and claim_interval_remaining(false) <= 0 then
+  if rules.auto_claim and st.rewards > 0 and claim_interval_remaining() <= 0 then
     return { kind = "claim", key = "claim", text = string.format("领取暂存奖励（%d 项）", st.rewards) }
   end
   -- 4. 自动收获成熟作物（配置了收获间隔时攒批到点用批量收获协议一次收完，大幅减少经验弹窗刷屏）。
@@ -1302,7 +1307,7 @@ local function status_text(st, plan, action_text)
   end
   local text = string.format("%s · 种子仓 %d/%d", mode_text, #st.warehouse, st.max_slots)
   if st.rewards > 0 then
-    local c_rem = rules and rules.auto_claim and claim_interval_remaining(not plan.has_target) or 0
+    local c_rem = rules and rules.auto_claim and claim_interval_remaining() or 0
     if c_rem >= 1 and (rules and (rules.claim_interval or 0) > 0) then
       text = text .. string.format(" · 暂存 %d 项（%ds后领）", st.rewards, math.ceil(c_rem))
     else
@@ -1433,7 +1438,7 @@ local function tick_body(ctx, step)
       retry_at = now + FAIL_RETRY
     else
       tick_stage = "plan"
-      local plan = build_plan(state, rules)
+      local plan = build_plan(state, rules, should_wait_claim_before_fallback())
       local text = status_text(state, plan, pending.text)
       tick_stage = "write"
       write_runtime_state(ctx, { mode = plan.mode, text = text })
@@ -1451,7 +1456,7 @@ local function tick_body(ctx, step)
   end
 
   tick_stage = "plan"
-  local plan = build_plan(state, rules)
+  local plan = build_plan(state, rules, should_wait_claim_before_fallback())
   local action = choose_action(ctx, state, plan)
   if action and now - last_action_at >= OP_GAP then
     tick_stage = "action:" .. tostring(action.kind)
@@ -1471,7 +1476,7 @@ local function tick_body(ctx, step)
   report(ctx, text)
   -- 空闲稳态自适应降频：无在途操作、无待立即执行的收获/领奖/重排、且 6 秒内无作物即将成熟（且未处于长间隔等待）时退避到 2.5s，减少游戏 GC 压力。
   local harvest_waiting = rules.auto_harvest and #state.mature > 0 and harvest_interval_remaining() <= 0
-  local claim_waiting = rules.auto_claim and state.rewards > 0 and claim_interval_remaining(not plan.has_target) <= 0
+  local claim_waiting = rules.auto_claim and state.rewards > 0 and claim_interval_remaining() <= 0
   local busy = pending ~= nil or action ~= nil or harvest_waiting or claim_waiting or now < retry_at
   if not busy and rules.auto_harvest and harvest_interval_remaining() <= IMMINENT_MATURE_SEC and (state.server_now or 0) > 0 and state.crops then
     for _, c in ipairs(state.crops) do

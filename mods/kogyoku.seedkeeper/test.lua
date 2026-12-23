@@ -990,11 +990,13 @@ do
     and not st.mature[9102] and not st.mature[9103])
 end
 
--- 29. 领取暂存间隔：有目标种子时按配置间隔节流，目标种子耗尽缺种时提前领取补仓
+-- 29. 领取暂存间隔：无论目标模式还是兜底模式均严格按配置间隔节流，不提前领奖弹经验；冷却期内缺目标时先正常切入兜底补种
 do
   local ctx, st = new_env({
     target_crops = "1",
+    fallback_crops = "2",
     warehouse = { { 310005, 10, 2001 } },
+    bag = { [310006] = 50 },
     rewards = 2,
     auto_harvest = false,
     auto_claim = true,
@@ -1012,13 +1014,20 @@ do
   -- 满 40 秒后正常领取
   ticks(ctx, 35.0)
   check("领奖冷却到期后自动领取暂存", st.calls.claim == 2 and st.rewards == 0)
-  -- 刚领完不久，目标种子被消耗光（仓库和背包均无目标），应无视 40 秒长间隔提前领取补种
+  -- 刚领完不久，目标种子耗尽进入兜底模式：应严格遵守 40 秒间隔不提前领奖，且先正常补入兜底种子不卡住
   st.warehouse = {}
   st.rewards = 1
   st.daily_claim_target = 310005
-  ticks(ctx, 4.0)
-  check("目标种子耗尽缺种时跳过长间隔提前领取并补入种子仓",
-    st.calls.claim == 3 and st.rewards == 0 and #st.warehouse == 1 and st.warehouse[1].id == 310005)
+  ticks(ctx, 10.0)
+  check("兜底模式下仍在领奖冷却期内不提前领暂存，且正常切入兜底补种并显示倒计时",
+    st.calls.claim == 2 and st.rewards == 1
+    and #st.warehouse == 1 and st.warehouse[1].id == 310006
+    and type(st.last_status) == "string" and st.last_status:find("后领", 1, true) ~= nil)
+  -- 满 40 秒后才领取暂存并切回目标种子
+  ticks(ctx, 35.0)
+  check("兜底模式下冷却到期后再领取暂存并回流目标种子",
+    st.calls.claim == 3 and st.rewards == 0
+    and st.warehouse[1] and st.warehouse[1].id == 310005)
 end
 
 if failed > 0 then
